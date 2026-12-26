@@ -36,6 +36,9 @@ jobs:
       - name: Bridge selftest
         run: python bridge/muse_pc.py selftest
 
+      - name: MCP selftest
+        run: python bridge/mcp_server.py --selftest
+
       - name: Publish win-x64 single-file
         run: >-
           dotnet publish agent/MusePcLink.csproj -c Release -r win-x64
@@ -61,6 +64,19 @@ jobs:
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer/MusePCLink.iss "/DAppVersion=$version"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      # checksums.txt (SHA-256 của zip + installer) để cập nhật trong app đối chiếu
+      # trước khi chạy installer; đính kèm cả artifact lẫn GitHub Release.
+      - name: Generate checksums.txt
+        shell: pwsh
+        run: |
+          $files = @("dist/MusePCLink-win-x64.zip") + @(Get-ChildItem dist/MusePCLink-Setup-*.exe | ForEach-Object { $_.FullName })
+          $lines = foreach ($f in $files) {
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $f).Hash.ToLowerInvariant()
+            "$hash  $(Split-Path $f -Leaf)"
+          }
+          Set-Content -Path dist/checksums.txt -Value $lines -Encoding ascii
+          Get-Content dist/checksums.txt
+
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
@@ -68,6 +84,7 @@ jobs:
           path: |
             dist/MusePCLink-win-x64.zip
             dist/MusePCLink-Setup-*.exe
+            dist/checksums.txt
           if-no-files-found: error
 
       # Ký số: bản phát hành chính thức được ký qua SignPath Foundation
@@ -81,4 +98,5 @@ jobs:
           files: |
             dist/MusePCLink-win-x64.zip
             dist/MusePCLink-Setup-*.exe
+            dist/checksums.txt
           generate_release_notes: true
