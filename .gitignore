@@ -1,0 +1,5 @@
+bin/
+obj/
+dist/
+bridge/keys/
+bridge/session.json
