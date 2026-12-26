@@ -96,6 +96,7 @@ internal sealed class ControlBannerOverlay : Form
     private readonly Stopwatch _topmostClock = new();
 
     private BannerMode _mode = BannerMode.Hidden;
+    private string? _restrictionText;
     private bool _busy;
     private DateTime _lingerUntilUtc = DateTime.MinValue;
     private bool _animating;
@@ -213,6 +214,22 @@ internal sealed class ControlBannerOverlay : Form
         }
         ReassertTopmost(force: true);
         UpdateAnimationState();
+    }
+
+    /// <summary>
+    /// Dòng giới hạn phiên hiện kèm banner (vd "chỉ đọc", "giới hạn thư mục: C:\\Work"):
+    /// null/rỗng = phiên toàn quyền như cũ. Đổi nội dung thì vẽ lại ngay.
+    /// </summary>
+    public void SetRestrictionText(string? text)
+    {
+        if (IsDisposed) return;
+        string? normalized = string.IsNullOrWhiteSpace(text) ? null : text.Trim();
+        if (normalized is not null && normalized.Length > 64)
+            normalized = normalized.Substring(0, 63) + "…";
+        if (normalized == _restrictionText) return;
+        _restrictionText = normalized;
+        if (_mode != BannerMode.Hidden)
+            Render();
     }
 
     /// <summary>Báo đang/hết thực thi lệnh. Chấm trạng thái "thở" nhẹ khi bận, giữ thêm ~1,2s để lệnh ngắn không gây chớp.</summary>
@@ -340,6 +357,8 @@ internal sealed class ControlBannerOverlay : Form
 
         bool paused = _mode == BannerMode.Paused;
         string mainText = paused ? PausedMainText : ActiveMainText;
+        if (_restrictionText is not null)
+            mainText += " · " + _restrictionText;
 
         int bannerH = Px(LogicalHeight);
         int shadow = Px(LogicalShadow);

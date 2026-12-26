@@ -5,17 +5,20 @@ namespace MusePcAgent.Core;
 
 /// <summary>
 /// Chắn rò rỉ chiều đọc (mặc định bật, không có công tắc tắt qua lệnh):
-/// che API key dạng sk-..., JWT, số thẻ 13-19 chữ số (liền hoặc cách bằng khoảng trắng/gạch)
-/// và mã OTP 4-8 chữ số khi đứng gần ngữ cảnh mã/OTP/code trong mọi văn bản Agent trả về
-/// (snapshot_text, cây UI, OCR, clipboard.read, nội dung text của file.read).
-/// Che bằng nhãn cố định, không giữ lại bất kỳ ký tự nào của giá trị gốc.
+/// che API key dạng sk-..., JWT, số thẻ 13-19 chữ số (liền hoặc cách bằng khoảng trắng/gạch,
+/// CHỈ khi qua kiểm tra Luhn — tránh che nhầm mã đơn/mã vạch dài) và mã OTP 4-8 chữ số khi
+/// đứng gần ngữ cảnh mã/OTP/code trong mọi văn bản Agent trả về (snapshot_text, cây UI, OCR,
+/// clipboard.read, nội dung text của file.read, dòng khớp của file.search).
+/// Che bằng nhãn [REDACTED:TYPE], không giữ lại bất kỳ ký tự nào của giá trị gốc.
+/// Ngoại lệ duy nhất: file.read/file.search trong thư mục tin cậy (trusted-folders.json cạnh
+/// exe, mặc định rỗng — xem <see cref="TrustedFolders"/>); đường dẫn nhạy cảm vẫn bị DENY.
 /// </summary>
 public static class SensitiveTextMasker
 {
-    public const string MaskedApiKey = "[đã che API key]";
-    public const string MaskedJwt = "[đã che JWT]";
-    public const string MaskedCard = "[đã che số thẻ]";
-    public const string MaskedOtp = "[đã che OTP]";
+    public const string MaskedApiKey = "[REDACTED:API_KEY]";
+    public const string MaskedJwt = "[REDACTED:JWT]";
+    public const string MaskedCard = "[REDACTED:CARD]";
+    public const string MaskedOtp = "[REDACTED:OTP]";
 
     // JWT: header base64url gần như luôn bắt đầu bằng eyJ ({"alg":...).
     private static readonly Regex JwtRegex = new(
@@ -60,8 +63,8 @@ public static class SensitiveTextMasker
         r = ApiKeyRegex.Replace(r, _ => { count++; return MaskedApiKey; });
         r = CardRegex.Replace(r, m =>
         {
-            int digits = m.Value.Count(char.IsDigit);
-            if (digits is < 13 or > 19) return m.Value;
+            // Chỉ che khi qua Luhn: mã đơn/mã vạch 13-19 chữ số không qua Luhn được giữ nguyên.
+            if (!IsLuhnValid(m.Value)) return m.Value;
             count++;
             return MaskedCard;
         });
@@ -76,6 +79,30 @@ public static class SensitiveTextMasker
             return MaskedOtp + m.Groups["mid"].Value + m.Groups["ctx"].Value;
         });
         return new MaskResult(r, count);
+    }
+
+    /// <summary>Kiểm tra Luhn trên dãy 13-19 chữ số (bỏ qua khoảng trắng/gạch ngăn nhóm).</summary>
+    public static bool IsLuhnValid(string? value)
+    {
+        if (string.IsNullOrEmpty(value)) return false;
+        int digits = 0, sum = 0;
+        bool doubleDigit = false;
+        for (int i = value.Length - 1; i >= 0; i--)
+        {
+            char c = value[i];
+            if (c is ' ' or '-') continue;
+            if (!char.IsDigit(c)) return false;
+            int d = c - '0';
+            digits++;
+            if (doubleDigit)
+            {
+                d *= 2;
+                if (d > 9) d -= 9;
+            }
+            sum += d;
+            doubleDigit = !doubleDigit;
+        }
+        return digits is >= 13 and <= 19 && sum % 10 == 0;
     }
 
     /// <summary>Che mọi chuỗi trong cây JSON (tên phần tử, value, tiêu đề...) tại chỗ. Trả về số chỗ đã che.</summary>
@@ -167,5 +194,85 @@ public static class PasswordManagerWindow
         string p = processName.Trim().ToLowerInvariant();
         if (p.EndsWith(".exe", StringComparison.Ordinal)) p = p.Substring(0, p.Length - 4);
         return p;
+    }
+}
+
+/// <summary>
+/// Thư mục tin cậy: ngoại lệ chắn rò rỉ cho file.read (và dòng khớp file.search).
+/// Người dùng tự khai trong <c>trusted-folders.json</c> cạnh exe Agent — mặc định file
+/// không có/rỗng nên KHÔNG thư mục nào được tin cậy. Định dạng chấp nhận:
+/// mảng chuỗi <c>["C:\\Work\\tin-cay"]</c> hoặc object <c>{"folders": [...]}</c> /
+/// <c>{"trusted_folders": [...]}</c>. File hỏng/sai định dạng -> coi như rỗng (fail-closed).
+/// Tin cậy chỉ tắt việc che nội dung; đường dẫn nhạy cảm (.ssh, .env, thư mục Agent...)
+/// vẫn bị policy DENY như thường, và clipboard/cây UI/OCR vẫn che như cũ.
+/// </summary>
+public static class TrustedFolders
+{
+    public const string FileName = "trusted-folders.json";
+    public const int MaxFolders = 64;
+
+    /// <summary>Đọc danh sách thư mục tin cậy từ file; thiếu file/hỏng -> danh sách rỗng.</summary>
+    public static IReadOnlyList<string> LoadFromFile(string? path)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+                return Array.Empty<string>();
+            return Parse(File.ReadAllText(path));
+        }
+        catch
+        {
+            return Array.Empty<string>();
+        }
+    }
+
+    /// <summary>Parse nội dung trusted-folders.json; sai định dạng -> rỗng (fail-closed).</summary>
+    public static IReadOnlyList<string> Parse(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return Array.Empty<string>();
+        try
+        {
+            var node = JsonNode.Parse(json);
+            JsonArray? arr = node switch
+            {
+                JsonArray a => a,
+                JsonObject o => (o["folders"] ?? o["trusted_folders"]) as JsonArray,
+                _ => null,
+            };
+            if (arr is null) return Array.Empty<string>();
+            var list = new List<string>();
+            foreach (var item in arr)
+            {
+                if (item is JsonValue v && v.TryGetValue<string>(out var s) &&
+                    !string.IsNullOrWhiteSpace(s) && list.Count < MaxFolders)
+                    list.Add(s.Trim());
+            }
+            return list;
+        }
+        catch
+        {
+            return Array.Empty<string>();
+        }
+    }
+
+    /// <summary>
+    /// Đường dẫn có nằm trong một thư mục tin cậy không (so theo đoạn đường dẫn đã chuẩn hóa
+    /// kiểu Windows, không phân biệt hoa thường; "C:\Work\tin-cay2" không khớp "C:\Work\tin-cay").
+    /// </summary>
+    public static bool IsTrusted(string? path, IReadOnlyList<string>? trustedFolders)
+    {
+        if (string.IsNullOrWhiteSpace(path) || trustedFolders is null || trustedFolders.Count == 0)
+            return false;
+        string n = PathRules.Normalize(path).TrimEnd('\\');
+        if (n.Length == 0) return false;
+        foreach (var folder in trustedFolders)
+        {
+            if (string.IsNullOrWhiteSpace(folder)) continue;
+            string f = PathRules.Normalize(folder).TrimEnd('\\');
+            if (f.Length == 0) continue;
+            if (n == f || n.StartsWith(f + "\\", StringComparison.Ordinal))
+                return true;
+        }
+        return false;
     }
 }

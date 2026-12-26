@@ -3,8 +3,18 @@ using System.Text.Json.Nodes;
 
 namespace MusePcAgent.Core;
 
-/// <summary>Thông tin bản mới lấy từ GitHub Releases (chỉ để thông báo + mở trang tải, không tự tải/chạy file).</summary>
-public sealed record UpdateInfo(string Tag, string HtmlUrl);
+/// <summary>
+/// Thông tin bản mới lấy từ GitHub Releases. Ngoài trang tải, mang URL asset installer +
+/// checksums.txt (nếu release có) để cập nhật trực tiếp trong app sau khi người dùng bấm
+/// "Cập nhật ngay" — không bao giờ tự tải/chạy khi chưa bấm.
+/// </summary>
+public sealed record UpdateInfo(
+    string Tag, string HtmlUrl,
+    string? InstallerName = null, string? InstallerUrl = null, string? ChecksumsUrl = null)
+{
+    public bool HasInstallerAssets =>
+        InstallerName is not null && InstallerUrl is not null && ChecksumsUrl is not null;
+}
 
 /// <summary>
 /// Logic thuần cho việc tự kiểm tra bản mới:
@@ -73,7 +83,30 @@ public static class UpdateCheck
             string? url = P.Str(o, "html_url")?.Trim();
             if (string.IsNullOrEmpty(url) || !url.StartsWith(AllowedUrlPrefix, StringComparison.OrdinalIgnoreCase))
                 url = ReleasesPageUrl;
-            return new UpdateInfo(tag, url);
+
+            // Asset đính kèm release: installer MusePCLink-Setup-*.exe + checksums.txt.
+            // Chỉ nhận URL tải thuộc repo chính thức; asset lạ bị bỏ qua.
+            string? installerName = null, installerUrl = null, checksumsUrl = null;
+            if (o["assets"] is JsonArray assets)
+            {
+                foreach (var item in assets)
+                {
+                    if (item is not JsonObject asset) continue;
+                    string? name = P.Str(asset, "name")?.Trim();
+                    string? download = P.Str(asset, "browser_download_url")?.Trim();
+                    if (!UpdateInstall.IsAllowedAssetUrl(download)) continue;
+                    if (installerUrl is null && UpdateInstall.IsInstallerAssetName(name))
+                    {
+                        installerName = name;
+                        installerUrl = download;
+                    }
+                    else if (checksumsUrl is null && UpdateInstall.IsChecksumsAssetName(name))
+                    {
+                        checksumsUrl = download;
+                    }
+                }
+            }
+            return new UpdateInfo(tag, url, installerName, installerUrl, checksumsUrl);
         }
         catch
         {
@@ -82,13 +115,18 @@ public static class UpdateCheck
     }
 
     /// <summary>Trạng thái lưu trong thư mục dữ liệu app (update-check.json).</summary>
-    public sealed record State(DateTimeOffset? LastCheckedUtc, string? LatestTag, string? HtmlUrl)
+    public sealed record State(
+        DateTimeOffset? LastCheckedUtc, string? LatestTag, string? HtmlUrl,
+        string? InstallerName = null, string? InstallerUrl = null, string? ChecksumsUrl = null)
     {
         public string ToJson() => new JsonObject
         {
             ["last_checked_utc"] = LastCheckedUtc?.ToString("O"),
             ["latest_tag"] = LatestTag,
             ["html_url"] = HtmlUrl,
+            ["installer_name"] = InstallerName,
+            ["installer_url"] = InstallerUrl,
+            ["checksums_url"] = ChecksumsUrl,
         }.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
 
         public static State FromJson(string? json)
@@ -105,7 +143,18 @@ public static class UpdateCheck
                 string? url = P.Str(o, "html_url");
                 if (string.IsNullOrEmpty(url) || !url.StartsWith(AllowedUrlPrefix, StringComparison.OrdinalIgnoreCase))
                     url = ReleasesPageUrl;
-                return new State(last, string.IsNullOrWhiteSpace(tag) ? null : tag, url);
+                string? installerName = P.Str(o, "installer_name");
+                string? installerUrl = P.Str(o, "installer_url");
+                string? checksumsUrl = P.Str(o, "checksums_url");
+                if (!UpdateInstall.IsInstallerAssetName(installerName) ||
+                    !UpdateInstall.IsAllowedAssetUrl(installerUrl))
+                {
+                    installerName = null;
+                    installerUrl = null;
+                }
+                if (!UpdateInstall.IsAllowedAssetUrl(checksumsUrl)) checksumsUrl = null;
+                return new State(last, string.IsNullOrWhiteSpace(tag) ? null : tag, url,
+                    installerName, installerUrl, checksumsUrl);
             }
             catch
             {
@@ -116,7 +165,7 @@ public static class UpdateCheck
         /// <summary>Bản mới đang chờ (nếu tag đã biết mới hơn version hiện tại) để hiện thông báo ngay cả khi chưa kiểm tra lại.</summary>
         public UpdateInfo? PendingUpdate(string currentVersion) =>
             IsNewer(LatestTag, currentVersion)
-                ? new UpdateInfo(LatestTag!, HtmlUrl ?? ReleasesPageUrl)
+                ? new UpdateInfo(LatestTag!, HtmlUrl ?? ReleasesPageUrl, InstallerName, InstallerUrl, ChecksumsUrl)
                 : null;
     }
 }

@@ -11,7 +11,12 @@ public sealed record SessionCodeInfo(
     string AgentPublicKey,   // base64
     string SessionSecret,    // base64 (32 byte)
     string Machine,
-    long ExpiresAt);         // unix giây
+    long ExpiresAt,          // unix giây
+    IReadOnlyList<string>? Scope = null,   // thư mục được phép (v1.3.0; null/rỗng = không giới hạn)
+    bool ReadOnly = false)   // phiên chỉ đọc (v1.3.0; mã cũ không có = false)
+{
+    public SessionRestrictions Restrictions => SessionRestrictions.Create(Scope, ReadOnly);
+}
 
 public static class SessionCode
 {
@@ -29,6 +34,13 @@ public static class SessionCode
             ["machine"] = info.Machine,
             ["expires_at"] = info.ExpiresAt,
         };
+        // Chỉ ghi scope/read_only khi có giới hạn: mã không giới hạn giữ nguyên dạng cũ.
+        var restrictions = info.Restrictions;
+        if (restrictions.HasScope)
+            obj["scope"] = new JsonArray(
+                restrictions.ScopeFolders.Select(f => (JsonNode)JsonValue.Create(f)).ToArray());
+        if (restrictions.ReadOnly)
+            obj["read_only"] = true;
         return Prefix + Base64Url.Encode(CanonicalJson.SerializeToUtf8(obj));
     }
 
@@ -49,7 +61,9 @@ public static class SessionCode
             node["agent_public_key"]?.GetValue<string>() ?? throw new FormatException("Thiếu agent_public_key"),
             node["session_secret"]?.GetValue<string>() ?? throw new FormatException("Thiếu session_secret"),
             node["machine"]?.GetValue<string>() ?? "",
-            node["expires_at"]?.GetValue<long>() ?? throw new FormatException("Thiếu expires_at"));
+            node["expires_at"]?.GetValue<long>() ?? throw new FormatException("Thiếu expires_at"),
+            ParseScope(node),
+            node["read_only"] is JsonValue ro && ro.TryGetValue<bool>(out var roVal) && roVal);
         var pk = B64.TryDecode(info.AgentPublicKey);
         var sec = B64.TryDecode(info.SessionSecret);
         if (pk is null || pk.Length != 32) throw new FormatException("agent_public_key không hợp lệ");
@@ -57,16 +71,38 @@ public static class SessionCode
         return info;
     }
 
+    private static IReadOnlyList<string>? ParseScope(JsonObject node)
+    {
+        if (node["scope"] is not JsonArray arr) return null;
+        var list = new List<string>();
+        foreach (var item in arr)
+            if (item is JsonValue v && v.TryGetValue<string>(out var folder) &&
+                !string.IsNullOrWhiteSpace(folder))
+                list.Add(folder.Trim());
+        return list.Count > 0 ? list : null;
+    }
+
     /// <summary>Nội dung người dùng sao chép gửi cho trợ lý AI (đúng mẫu trong SPEC + NAME-NOTE: Muse PC Link).</summary>
-    public static string BuildShareText(string code) =>
-        "Đây là mã phiên Muse PC Link để bạn điều khiển máy tính của tôi trong phiên này: " + code +
-        ". Hãy đọc file HUONG-DAN-CHO-AI.md tôi gửi kèm (nếu chưa có, hãy xin tôi file đó), kết nối bằng Bridge theo hướng dẫn, " +
-        "kiểm tra trạng thái máy rồi báo lại cho tôi. Chỉ làm việc tôi yêu cầu; việc xóa file/chuyển tiền/giao dịch phải hỏi tôi xác nhận trước.";
+    public static string BuildShareText(string code) => BuildShareText(code, null);
+
+    public static string BuildShareText(string code, SessionRestrictions? restrictions)
+    {
+        string limit = restrictions is { IsUnrestricted: false }
+            ? " Lưu ý phiên này có giới hạn do tôi chọn trong app: " + restrictions.DescribeVi() +
+              " — Agent sẽ chặn lệnh ngoài giới hạn, đừng cố vòng qua."
+            : "";
+        return "Đây là mã phiên Muse PC Link để bạn điều khiển máy tính của tôi trong phiên này: " + code +
+            ". Hãy đọc file HUONG-DAN-CHO-AI.md tôi gửi kèm (nếu chưa có, hãy xin tôi file đó), kết nối bằng Bridge theo hướng dẫn, " +
+            "kiểm tra trạng thái máy rồi báo lại cho tôi. Chỉ làm việc tôi yêu cầu; việc xóa file/chuyển tiền/giao dịch phải hỏi tôi xác nhận trước." +
+            limit;
+    }
 
     /// <summary>Bản rút gọn để xem trước trên giao diện (mã bị cắt giữa).</summary>
-    public static string BuildPreviewText(string code)
+    public static string BuildPreviewText(string code) => BuildPreviewText(code, null);
+
+    public static string BuildPreviewText(string code, SessionRestrictions? restrictions)
     {
         string shortCode = code.Length > 40 ? code.Substring(0, 24) + "…" + code.Substring(code.Length - 8) : code;
-        return BuildShareText(shortCode);
+        return BuildShareText(shortCode, restrictions);
     }
 }

@@ -10,7 +10,9 @@ namespace MusePcLink;
 /// Thực thi toàn bộ method trong SPEC.md (gồm input.paste, ui.act, ui.ocr và guarded sequence),
 /// nối trực tiếp vào ICommandExecutor của MusePcAgent.Core.CommandProcessor.
 /// Lệnh hành động giao diện mặc định chờ quiescence tối đa ~800ms rồi trả kèm snapshot_text
-/// compact rút gọn + status_diff; truyền snapshot=false để tắt cả chờ lẫn snapshot.
+/// compact + status_diff. v1.2.1: cùng cửa sổ/app và thay đổi ít -> snapshot_mode="diff"
+/// chỉ gửi dòng thay đổi; đổi giao diện/thay đổi lớn/lần đầu -> "full" tối đa 60 dòng.
+/// Tham số snapshot: "full"|"diff"|"none" (hoặc false) để ép chế độ; mặc định tự động.
 /// </summary>
 internal sealed class WindowsCommandExecutor : MusePcAgent.Core.ICommandExecutor
 {
@@ -31,7 +33,11 @@ internal sealed class WindowsCommandExecutor : MusePcAgent.Core.ICommandExecutor
     private readonly SyntheticInputGuard _inputGuard;
     private readonly AuditLogger _audit;
     private readonly MacroStore _macros;
+    private readonly JobManager _jobs;
+    private readonly Func<bool> _isKeepAwakeActive;
     private readonly Func<string?> _getTailnetIp;
+    private readonly Dictionary<string, SnapshotDiff.State> _lastSnapshotBySession = new(StringComparer.Ordinal);
+    private readonly object _snapshotLock = new();
     private readonly Stopwatch _uptime = Stopwatch.StartNew();
 
     public WindowsCommandExecutor(
@@ -46,7 +52,9 @@ internal sealed class WindowsCommandExecutor : MusePcAgent.Core.ICommandExecutor
         SyntheticInputGuard inputGuard,
         AuditLogger audit,
         MacroStore macros,
-        Func<string?> getTailnetIp)
+        Func<string?> getTailnetIp,
+        JobManager? jobs = null,
+        Func<bool>? isKeepAwakeActive = null)
     {
         _sessions = sessions;
         _config = config;
@@ -60,6 +68,8 @@ internal sealed class WindowsCommandExecutor : MusePcAgent.Core.ICommandExecutor
         _audit = audit;
         _macros = macros;
         _getTailnetIp = getTailnetIp;
+        _jobs = jobs ?? new JobManager();
+        _isKeepAwakeActive = isKeepAwakeActive ?? (() => false);
     }
 
     private static readonly HashSet<string> ActionMethods = new(StringComparer.Ordinal)
@@ -76,28 +86,60 @@ internal sealed class WindowsCommandExecutor : MusePcAgent.Core.ICommandExecutor
         if (method != "system.status" && (_sessions.IsLocked || Win32Native.IsWorkstationLocked()))
             throw new CommandException("locked", "Máy đang khóa màn hình; không thực thi lệnh điều khiển.");
 
-        bool wantSnapshot = ActionMethods.Contains(method) && P.Bool(prms, "snapshot") != false;
+        // Lớp cưỡng chế thứ hai cho giới hạn phiên (scope/chỉ đọc): CommandProcessor đã kiểm ở
+        // tầng policy, executor kiểm lại ngay trước khi chạy để không đường nào lách được.
+        if (method != "system.status" &&
+            SessionRestrictionPolicy.Check(method, prms, ctx.Restrictions ?? _sessions.Active?.Restrictions, _facts)
+                is PolicyDecision restricted)
+            throw new CommandException("policy_denied", restricted.Reason);
+
+        string? snapshotMode = ParseSnapshotMode(prms);
+        bool wantSnapshot = ActionMethods.Contains(method) && snapshotMode != "none";
         UiStateCapture? before = wantSnapshot ? CaptureUiState(ct) : null;
 
         ExecResult result = Dispatch(method, prms, ctx, ct);
 
-        if (wantSnapshot && result.Result is JsonObject resultObj)
+        if (result.Result is JsonObject resultObj)
         {
-            try
+            if (!wantSnapshot && ActionMethods.Contains(method))
             {
-                WaitForQuiescence(800, ct);
-                UiStateCapture after = CaptureUiState(ct);
-                if (resultObj["snapshot_text"] is null)
-                    resultObj["snapshot_text"] = after.SnapshotText ?? "";
-                resultObj["status_diff"] = BuildStatusDiff(before, after);
+                resultObj.Remove("snapshot_text");
+                resultObj.Remove("status_diff");
             }
-            catch (OperationCanceledException)
+            else if (wantSnapshot)
             {
-                throw;
-            }
-            catch
-            {
-                // Snapshot phụ thất bại không được làm hỏng kết quả lệnh chính
+                try
+                {
+                    WaitForQuiescence(800, ct);
+                    UiStateCapture after = CaptureUiState(ct);
+                    string rawText = resultObj["snapshot_text"]?.GetValue<string>() ?? after.SnapshotText ?? "";
+                    SnapshotDiff.State? previous;
+                    lock (_snapshotLock)
+                        _lastSnapshotBySession.TryGetValue(ctx.SessionId, out previous);
+                    // Ưu tiên trạng thái phiên (lần gửi gần nhất) hơn ảnh chụp ngay trước lệnh:
+                    // AI đã có full của màn hình này rồi thì chỉ cần phần thay đổi.
+                    var decision = SnapshotDiff.Decide(
+                        previous ?? (before is null ? null
+                            : new SnapshotDiff.State(before.ForegroundHwnd, before.ForegroundProcess,
+                                before.ForegroundTitle, SnapshotDiff.CleanLines(before.SnapshotText))),
+                        after.ForegroundHwnd, after.ForegroundProcess, after.ForegroundTitle,
+                        rawText, snapshotMode);
+                    lock (_snapshotLock)
+                        _lastSnapshotBySession[ctx.SessionId] = decision.NewState;
+                    resultObj["snapshot_text"] = decision.Text;
+                    resultObj["snapshot_mode"] = decision.Mode;
+                    resultObj["snapshot_added_count"] = decision.AddedCount;
+                    resultObj["snapshot_removed_count"] = decision.RemovedCount;
+                    resultObj["status_diff"] = BuildStatusDiff(before, after, decision);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch
+                {
+                    // Snapshot phụ thất bại không được làm hỏng kết quả lệnh chính
+                }
             }
         }
 
@@ -130,16 +172,23 @@ internal sealed class WindowsCommandExecutor : MusePcAgent.Core.ICommandExecutor
             "clipboard.read" => ExecResult.Done(ExecClipboardRead()),
             "file.list" => ExecResult.Done(ExecFileList(prms, ct)),
             "file.read" => ExecResult.Done(ExecFileRead(prms, ct)),
+            "file.search" => ExecResult.Done(ExecFileSearch(prms, ct)),
             "file.write" => ExecResult.Done(ExecFileWrite(prms, ctx, ct)),
             "file.patch" => ExecResult.Done(ExecFilePatch(prms, ctx, ct)),
             "macro.save" => ExecResult.Done(ExecMacroSave(prms)),
             "macro.list" => ExecResult.Done(ExecMacroList()),
             "macro.run" => ExecMacroRun(prms, ctx, ct),
             "macro.delete" => ExecResult.Done(ExecMacroDelete(prms)),
+            "macro.export" => ExecResult.Done(ExecMacroExport(prms)),
+            "macro.import" => ExecResult.Done(ExecMacroImport(prms)),
             "file.delete" => ExecResult.Done(ExecFileDelete(prms)),
             "file.move" => ExecResult.Done(ExecFileMove(prms, ctx)),
             "file.mkdir" => ExecResult.Done(ExecFileMkdir(prms)),
             "shell.exec" => ExecResult.Done(ExecShellExec(prms, ct)),
+            "job.start" => ExecResult.Done(ExecJobStart(prms, ctx)),
+            "job.status" => ExecResult.Done(_jobs.Status(P.Str(prms, "job_id"), P.Long(prms, "offset"))),
+            "job.cancel" => ExecResult.Done(_jobs.Cancel(P.Str(prms, "job_id"))),
+            "doc.read" => ExecResult.Done(ExecDocRead(prms, ct)),
             "system.shutdown" => ExecResult.Done(ExecSystemShutdown(prms)),
             _ => throw new CommandException("unknown_method", "Lệnh không được hỗ trợ: " + method),
         };
@@ -168,7 +217,21 @@ internal sealed class WindowsCommandExecutor : MusePcAgent.Core.ICommandExecutor
         return new UiStateCapture(hwnd, title, proc, snapshot);
     }
 
-    private static JsonObject BuildStatusDiff(UiStateCapture? before, UiStateCapture after)
+    private static string? ParseSnapshotMode(JsonObject prms)
+    {
+        if (prms["snapshot"] is null) return null;
+        if (P.Bool(prms, "snapshot") == false) return "none";
+        string? mode = P.Str(prms, "snapshot")?.Trim().ToLowerInvariant();
+        return mode switch
+        {
+            null or "" or "auto" => null,
+            "full" or "diff" or "none" => mode,
+            _ => throw new CommandException("bad_params",
+                "Tham số snapshot chỉ nhận \"full\", \"diff\", \"none\" hoặc false."),
+        };
+    }
+
+    private static JsonObject BuildStatusDiff(UiStateCapture? before, UiStateCapture after, SnapshotDiff.Result decision)
     {
         static JsonObject FgJson(UiStateCapture? s) => s is null
             ? new JsonObject()
@@ -194,23 +257,22 @@ internal sealed class WindowsCommandExecutor : MusePcAgent.Core.ICommandExecutor
             .Split('\n', StringSplitOptions.RemoveEmptyEntries);
         var afterSet = new HashSet<string>(afterRawLines.Select(NormalizeLine), StringComparer.Ordinal);
 
-        var added = new JsonArray();
-        foreach (string line in afterRawLines)
-        {
-            if (!beforeLines.Contains(NormalizeLine(line)) && added.Count < 20)
-                added.Add(line);
-        }
+        int addedCount = afterRawLines.Count(l => !beforeLines.Contains(NormalizeLine(l)));
         int removedCount = beforeLines.Count(l => !afterSet.Contains(l));
 
-        return new JsonObject
+        // Không lặp snapshot_added nữa: dòng mới đã nằm trong snapshot_text (diff/full),
+        // status_diff chỉ giữ thông tin cửa sổ + cờ không đổi để tiết kiệm token.
+        var diff = new JsonObject
         {
             ["foreground_changed"] = before is null || before.ForegroundHwnd != after.ForegroundHwnd,
-            ["foreground_before"] = FgJson(before),
-            ["foreground_after"] = FgJson(after),
-            ["snapshot_added"] = added,
-            ["snapshot_removed_count"] = removedCount,
-            ["snapshot_unchanged"] = added.Count == 0 && removedCount == 0,
+            ["snapshot_unchanged"] = addedCount == 0 && removedCount == 0,
         };
+        if (decision.Mode == "full")
+        {
+            diff["foreground_before"] = FgJson(before);
+            diff["foreground_after"] = FgJson(after);
+        }
+        return diff;
     }
 
     /// <summary>
@@ -296,6 +358,10 @@ internal sealed class WindowsCommandExecutor : MusePcAgent.Core.ICommandExecutor
         }
 
         string stateName = locked && !_sessions.IsLocked ? "locked" : _sessions.StateName;
+        var restrictions = _sessions.CurrentRestrictions;
+        var monitors = ListMonitors();
+        var monitorsJson = new JsonArray();
+        foreach (var m in monitors) monitorsJson.Add(m.ToJson());
 
         return new JsonObject
         {
@@ -303,6 +369,10 @@ internal sealed class WindowsCommandExecutor : MusePcAgent.Core.ICommandExecutor
             ["agent_version"] = AppPaths.AgentVersion,
             ["session_state"] = stateName,
             ["locked"] = locked,
+            ["scope"] = new JsonArray(restrictions.ScopeFolders
+                .Select(f => (JsonNode)JsonValue.Create(f)).ToArray()),
+            ["read_only"] = restrictions.ReadOnly,
+            ["monitors"] = monitorsJson,
             ["screen"] = new JsonObject
             {
                 ["width"] = primary.Width,
@@ -312,9 +382,40 @@ internal sealed class WindowsCommandExecutor : MusePcAgent.Core.ICommandExecutor
             ["foreground"] = fgObj,
             ["ocr"] = OcrService.StatusJson(),
             ["tailnet_ip"] = _getTailnetIp(),
+            ["keep_awake"] = _isKeepAwakeActive(),
+            ["keep_awake_enabled"] = _config.KeepAwake,
+            ["jobs_running"] = _jobs.RunningCount,
             ["port"] = _config.Port,
             ["uptime_s"] = (long)_uptime.Elapsed.TotalSeconds,
         };
+    }
+
+    /// <summary>Danh sách màn hình vật lý (index, bounds, primary, scaling nếu lấy được) cho status/capture.</summary>
+    internal static IReadOnlyList<MonitorInfo> ListMonitors()
+    {
+        var result = new List<MonitorInfo>();
+        try
+        {
+            var screens = Screen.AllScreens;
+            for (int i = 0; i < screens.Length; i++)
+            {
+                var b = screens[i].Bounds;
+                int? scaling = Win32Native.GetScalingPercentForPoint(
+                    b.Left + Math.Max(0, b.Width / 2), b.Top + Math.Max(0, b.Height / 2));
+                result.Add(new MonitorInfo(i, b.X, b.Y, b.Width, b.Height, screens[i].Primary, scaling));
+            }
+        }
+        catch
+        {
+            // Rơi xuống fallback màn hình chính bên dưới.
+        }
+        if (result.Count == 0)
+        {
+            var primary = Screen.PrimaryScreen?.Bounds ?? new Rectangle(0, 0, 1920, 1080);
+            result.Add(new MonitorInfo(0, primary.X, primary.Y, primary.Width, primary.Height, true,
+                Win32Native.GetScalingPercentForWindow(IntPtr.Zero)));
+        }
+        return result;
     }
 
     private static JsonObject ExecWindowList()
@@ -431,6 +532,35 @@ internal sealed class WindowsCommandExecutor : MusePcAgent.Core.ICommandExecutor
                 ?? throw new CommandException("bad_params", "force phải là kiểu boolean.");
         }
 
+        // Đa màn hình + crop (v1.3.0): monitor_index chọn màn hình, crop_rect cắt vùng theo
+        // tọa độ pixel vật lý tương đối với màn hình được chọn. Không truyền -> như cũ.
+        long? monitorIndex = null;
+        if (prms["monitor_index"] is not null)
+        {
+            monitorIndex = P.Long(prms, "monitor_index")
+                ?? throw new CommandException("bad_params", "monitor_index phải là số nguyên >= 0 (xem system.status.monitors).");
+            if (monitorIndex < 0)
+                throw new CommandException("bad_params", "monitor_index phải là số nguyên >= 0 (xem system.status.monitors).");
+        }
+        var crop = CaptureGeometry.TryParseCropRect(prms, out var cropErr);
+        if (crop is null && cropErr.Length > 0)
+            throw new CommandException("bad_params", cropErr);
+        if (hwnd != IntPtr.Zero && (monitorIndex is not null || crop is not null))
+            throw new CommandException("bad_params",
+                "Không dùng hwnd chung với monitor_index/crop_rect: chụp cửa sổ (hwnd) hoặc chụp màn hình/vùng cắt (monitor_index/crop_rect).");
+
+        Rectangle? regionRect = null;
+        int? regionScaling = null;
+        int? resolvedMonitorIndex = null;
+        if (monitorIndex is not null || crop is not null)
+        {
+            var resolved = CaptureGeometry.Resolve(ListMonitors(), monitorIndex, crop, out var resolveErr)
+                ?? throw new CommandException("bad_params", resolveErr);
+            regionRect = new Rectangle(resolved.X, resolved.Y, resolved.Width, resolved.Height);
+            regionScaling = resolved.Monitor.ScalingPercent;
+            resolvedMonitorIndex = resolved.Monitor.Index;
+        }
+
         return _capture.Capture(
             hwnd,
             maxWidth,
@@ -441,7 +571,11 @@ internal sealed class WindowsCommandExecutor : MusePcAgent.Core.ICommandExecutor
                 : null,
             captureId => _ui.Snapshots.HasMarks(captureId),
             ct,
-            out _);
+            out _,
+            regionRect: regionRect,
+            regionScalingPercent: regionScaling,
+            monitorIndex: resolvedMonitorIndex,
+            cropRect: crop);
     }
 
     // =========================================================================
@@ -1396,7 +1530,13 @@ internal sealed class WindowsCommandExecutor : MusePcAgent.Core.ICommandExecutor
 
             if (TryDecodeTextFile(decodeSpan, truncated, out string decodedText, out string encodingName))
             {
-                var maskedContent = SensitiveTextMasker.MaskWithCount(CanonicalJson.SanitizeString(decodedText));
+                // Thư mục tin cậy (trusted-folders.json cạnh exe, mặc định rỗng): không che nội dung.
+                // Đọc lại file cấu hình mỗi lần để sửa tay có hiệu lực ngay, không cần khởi động lại Agent.
+                bool trusted = TrustedFolders.IsTrusted(
+                    fullPath, TrustedFolders.LoadFromFile(AppPaths.TrustedFoldersPath));
+                var maskedContent = trusted
+                    ? new SensitiveTextMasker.MaskResult(CanonicalJson.SanitizeString(decodedText), 0)
+                    : SensitiveTextMasker.MaskWithCount(CanonicalJson.SanitizeString(decodedText));
                 var textResult = new JsonObject
                 {
                     ["path"] = fullPath,
@@ -1410,6 +1550,8 @@ internal sealed class WindowsCommandExecutor : MusePcAgent.Core.ICommandExecutor
                 };
                 if (maskedContent.Count > 0)
                     textResult["sensitive_masked_count"] = maskedContent.Count;
+                if (trusted)
+                    textResult["trusted_folder"] = true;
                 return textResult;
             }
 
@@ -1436,6 +1578,26 @@ internal sealed class WindowsCommandExecutor : MusePcAgent.Core.ICommandExecutor
         {
             throw new CommandException("io_error", "Lỗi đọc file: " + ex.Message);
         }
+    }
+
+    private JsonObject ExecFileSearch(JsonObject prms, CancellationToken ct)
+    {
+        var opt = FileSearcher.TryParseParams(prms, DateTimeOffset.UtcNow, out var parseErr)
+            ?? throw new CommandException("bad_params", parseErr);
+        string rootFull = _facts.ResolveSafeFullPath(opt.Root, "root");
+        if (!Directory.Exists(rootFull))
+            throw new CommandException("not_found", "Thư mục gốc tìm kiếm không tồn tại: " + rootFull);
+
+        var trustedFolders = TrustedFolders.LoadFromFile(AppPaths.TrustedFoldersPath);
+        var result = FileSearcher.Search(
+            opt with { Root = rootFull },
+            // Policy hiện hành: bỏ qua mọi đường dẫn nhạy cảm (.ssh/.env/thư mục Agent/trình duyệt...)
+            // gặp trong lúc duyệt; thư mục hệ thống + reparse point do FileSearcher tự bỏ qua.
+            isSensitivePath: path => PathRules.IsSensitive(path, _facts.AgentDirectory, out _),
+            isTrustedPath: path => TrustedFolders.IsTrusted(path, trustedFolders),
+            ct: ct);
+        result["machine"] = Environment.MachineName;
+        return result;
     }
 
     private JsonObject ExecFileWrite(JsonObject prms, ExecContext ctx, CancellationToken ct)
@@ -1584,6 +1746,59 @@ internal sealed class WindowsCommandExecutor : MusePcAgent.Core.ICommandExecutor
             ["name"] = name,
             ["deleted"] = true,
         };
+    }
+
+    private JsonObject ExecMacroExport(JsonObject prms)
+    {
+        var all = _macros.List();
+        IReadOnlyList<MacroDefinition> selected = all;
+        if (prms["names"] is not null)
+        {
+            var names = P.StrList(prms, "names")
+                ?? throw new CommandException("bad_params", "names phải là mảng chuỗi tên macro (rỗng = xuất tất cả).");
+            if (names.Count > 0)
+            {
+                var picked = new List<MacroDefinition>();
+                foreach (var raw in names)
+                {
+                    string name = MacroStore.ValidateName(raw, out var nameErr)
+                        ?? throw new CommandException("bad_params", nameErr);
+                    var macro = _macros.Get(name)
+                        ?? throw new CommandException("not_found",
+                            "Không có macro tên \"" + name + "\" để xuất. Dùng macro.list để xem danh sách.");
+                    if (picked.All(m => !string.Equals(m.Name, macro.Name, StringComparison.OrdinalIgnoreCase)))
+                        picked.Add(macro);
+                }
+                selected = picked;
+            }
+        }
+        var export = MacroTransfer.BuildExport(selected, DateTimeOffset.UtcNow);
+        return new JsonObject
+        {
+            ["export"] = export,
+            ["count"] = selected.Count,
+            ["names"] = new JsonArray(selected
+                .Select(m => (JsonNode)JsonValue.Create(m.Name)).ToArray()),
+        };
+    }
+
+    private JsonObject ExecMacroImport(JsonObject prms)
+    {
+        string mode = MacroTransfer.NormalizeMode(P.Str(prms, "mode"), out var modeErr)
+            ?? throw new CommandException("bad_params", modeErr);
+        var items = MacroTransfer.TryParseImport(prms, out var importErr)
+            ?? throw new CommandException("bad_params", importErr);
+        bool previewOnly = P.Bool(prms, "preview") == true;
+        if (previewOnly)
+        {
+            var preview = MacroTransfer.Preview(
+                items, _macros.List().Select(m => m.Name).ToList(), mode);
+            return MacroTransfer.ResultJson(preview, mode, previewOnly: true);
+        }
+        // Ghi đè (mode=overwrite có trùng tên) đã qua CONFIRM ở PolicyEngine trước khi vào đây.
+        var result = MacroTransfer.Apply(_macros, items, mode);
+        AclHelper.TryRestrictFileToCurrentUser(AppPaths.MacrosPath, out _);
+        return result;
     }
 
     private ExecResult ExecMacroRun(JsonObject prms, ExecContext ctx, CancellationToken ct)
@@ -1800,6 +2015,67 @@ internal sealed class WindowsCommandExecutor : MusePcAgent.Core.ICommandExecutor
                 ["stderr_truncated"] = errTrunc,
             };
         }
+    }
+
+    /// <summary>
+    /// job.start: như shell.exec (argv/cwd/timeout_ms) nhưng trả job_id ngay, job chạy nền
+    /// tối đa 30 phút, tối đa 4 job đồng thời. Policy CONFIRM/DENY đã do PolicyEngine +
+    /// popup/token cưỡng chế trước khi tới đây.
+    /// </summary>
+    private JsonObject ExecJobStart(JsonObject prms, ExecContext ctx)
+    {
+        var argv = P.StrList(prms, "argv");
+        if (argv is null || argv.Count == 0 || string.IsNullOrWhiteSpace(argv[0]))
+            throw new CommandException("bad_params", "Thiếu mảng argv.");
+
+        string? cwdParam = P.Str(prms, "cwd");
+        string? workingDir = null;
+        if (!string.IsNullOrWhiteSpace(cwdParam))
+        {
+            workingDir = _facts.ResolveSafeFullPath(cwdParam, "cwd");
+            if (!Directory.Exists(workingDir))
+                throw new CommandException("not_found", "Thư mục làm việc cwd không tồn tại: " + workingDir);
+        }
+        long? timeoutMs = prms["timeout_ms"] is null ? null : P.Long(prms, "timeout_ms");
+        return _jobs.Start(argv, workingDir, timeoutMs, ctx.SessionId);
+    }
+
+    /// <summary>
+    /// doc.read: trích văn bản PDF/DOCX phía Agent (DocReader, không dependency ngoài).
+    /// Cùng chính sách file.read: đường dẫn nhạy cảm đã bị PolicyEngine DENY + ResolveSafeFullPath
+    /// kiểm lại; nội dung che [REDACTED:*] trừ thư mục tin cậy.
+    /// </summary>
+    private JsonObject ExecDocRead(JsonObject prms, CancellationToken ct)
+    {
+        string fullPath = _facts.ResolveSafeFullPath(P.Str(prms, "path"));
+        if (!File.Exists(fullPath))
+            throw new CommandException("not_found", "File không tồn tại: " + fullPath);
+        int maxPages = DocReader.NormalizeMaxPages(P.Long(prms, "max_pages"));
+        int maxChars = DocReader.NormalizeMaxChars(P.Long(prms, "max_chars"));
+        DocReadResult doc = DocReader.Read(fullPath, maxPages, maxChars, ct);
+
+        bool trusted = TrustedFolders.IsTrusted(
+            fullPath, TrustedFolders.LoadFromFile(AppPaths.TrustedFoldersPath));
+        var masked = trusted
+            ? new SensitiveTextMasker.MaskResult(CanonicalJson.SanitizeString(doc.Text), 0)
+            : SensitiveTextMasker.MaskWithCount(CanonicalJson.SanitizeString(doc.Text));
+
+        var result = new JsonObject
+        {
+            ["path"] = fullPath,
+            ["format"] = doc.Format,
+            ["text"] = masked.Text,
+            ["chars"] = masked.Text.Length,
+            ["truncated"] = doc.Truncated,
+            ["machine"] = Environment.MachineName,
+        };
+        if (doc.TotalPages is int totalPages) result["total_pages"] = totalPages;
+        if (doc.PagesRead is int pagesRead) result["pages_read"] = pagesRead;
+        if (masked.Count > 0)
+            result["sensitive_masked_count"] = masked.Count;
+        if (trusted)
+            result["trusted_folder"] = true;
+        return result;
     }
 
     private JsonObject ExecSystemShutdown(JsonObject prms)

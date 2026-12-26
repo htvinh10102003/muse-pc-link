@@ -126,12 +126,32 @@ internal sealed class ScreenCaptureService
         Func<CaptureItem, Bitmap, JsonArray>? annotateElements,
         Func<string, bool>? marksExistForCapture,
         CancellationToken ct,
-        out CaptureItem capturedItem)
+        out CaptureItem capturedItem,
+        Rectangle? regionRect = null,
+        int? regionScalingPercent = null,
+        int? monitorIndex = null,
+        (int X, int Y, int W, int H)? cropRect = null)
     {
         ct.ThrowIfCancellationRequested();
 
         int effectiveMaxWidth = Math.Clamp(maxWidth, CaptureCoordinateMapper.MinMaxWidth, CaptureCoordinateMapper.MaxMaxWidth);
-        using Bitmap rawBitmap = CaptureRawBitmap(requestedHwnd, out Rectangle physRect, out int scalingPct, out IntPtr[] popupHwnds);
+        // regionRect: chụp một màn hình/vùng cắt theo tọa độ vật lý tuyệt đối (monitor_index/crop_rect).
+        Bitmap rawBitmap;
+        Rectangle physRect;
+        int scalingPct;
+        IntPtr[] popupHwnds;
+        if (regionRect is Rectangle region)
+        {
+            physRect = region;
+            scalingPct = regionScalingPercent ?? Win32Native.GetScalingPercentForWindow(IntPtr.Zero);
+            popupHwnds = Array.Empty<IntPtr>();
+            rawBitmap = CaptureScreenRect(region);
+        }
+        else
+        {
+            rawBitmap = CaptureRawBitmap(requestedHwnd, out physRect, out scalingPct, out popupHwnds);
+        }
+        using var rawBitmapOwned = rawBitmap;
 
         ct.ThrowIfCancellationRequested();
         int srcW = rawBitmap.Width;
@@ -150,7 +170,10 @@ internal sealed class ScreenCaptureService
 
         // Tile diff trên ảnh chưa vẽ mark, để nhãn SoM không tự làm ảnh "thay đổi".
         byte[] grid = ComputeTileGrid(scaled);
-        long tileKey = requestedHwnd.ToInt64();
+        // Vùng chụp màn hình/crop phân biệt theo rect để tile-diff không lẫn với chụp cửa sổ/toàn màn hình.
+        long tileKey = regionRect is not null
+            ? HashCode.Combine(physRect.X, physRect.Y, physRect.Width, physRect.Height)
+            : requestedHwnd.ToInt64();
         TilePerceptualDiff.DiffSummary? diff = null;
         string? previousCaptureId = null;
         lock (_tileLock)
@@ -214,6 +237,13 @@ internal sealed class ScreenCaptureService
         }
         if (popupHwnds.Length > 0)
             result["popup_count"] = popupHwnds.Length;
+        if (monitorIndex is int monIdx)
+            result["monitor_index"] = monIdx;
+        if (cropRect is { } crop)
+            result["crop_rect"] = new JsonObject
+            {
+                ["x"] = crop.X, ["y"] = crop.Y, ["w"] = crop.W, ["h"] = crop.H,
+            };
 
         if (unchanged)
         {

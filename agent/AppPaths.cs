@@ -17,7 +17,7 @@ namespace MusePcLink;
 internal static class AppPaths
 {
     public const string AppDisplayName = "Muse PC Link";
-    public const string AgentVersion = "1.2.0";
+    public const string AgentVersion = "1.3.0";
     public const string RunRegistryKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     public const string RunRegistryValueName = "MusePCLink";
 
@@ -28,8 +28,27 @@ internal static class AppPaths
     public static string LogsDirectory { get; } = Path.Combine(BaseDirectory, "logs");
     /// <summary>Kho macro (macro.save/list/run/delete) trong thư mục dữ liệu app cạnh exe.</summary>
     public static string MacrosPath { get; } = Path.Combine(BaseDirectory, "macros.json");
+    /// <summary>
+    /// Thư mục tin cậy cho chắn rò rỉ (file.read trong các thư mục này không che [REDACTED:*]).
+    /// Người dùng tự sửa tay; mặc định file chứa mảng rỗng [] = không tin cậy thư mục nào.
+    /// </summary>
+    public static string TrustedFoldersPath { get; } = Path.Combine(BaseDirectory, TrustedFolders.FileName);
     /// <summary>Mốc kiểm tra bản mới gần nhất (tối đa 1 lần/ngày) trong thư mục dữ liệu app cạnh exe.</summary>
     public static string UpdateCheckPath { get; } = Path.Combine(BaseDirectory, "update-check.json");
+
+    /// <summary>Tạo trusted-folders.json rỗng ([]) cạnh exe nếu chưa có để người dùng biết chỗ khai báo.</summary>
+    public static void EnsureTrustedFoldersFile()
+    {
+        try
+        {
+            if (!File.Exists(TrustedFoldersPath))
+                File.WriteAllText(TrustedFoldersPath, "[]" + Environment.NewLine, new UTF8Encoding(false));
+        }
+        catch
+        {
+            // Thư mục chỉ đọc: coi như không có thư mục tin cậy (fail-closed).
+        }
+    }
 
     private static string ResolveExePath()
     {

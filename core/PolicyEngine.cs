@@ -16,6 +16,8 @@ public interface IPolicyFacts
 {
     /// <summary>Thư mục chứa exe Agent (+ logs, config, agent-keys.json).</summary>
     string AgentDirectory { get; }
+    /// <summary>Tên máy Windows đích — chèn vào mọi mô tả CONFIRM để người dùng biết đang duyệt máy nào.</summary>
+    string MachineName => Environment.MachineName;
     /// <summary>Các dạng đường dẫn cần kiểm: đã mở rộng biến môi trường, GetFullPath, tên dài, đích symlink/junction.</summary>
     IReadOnlyList<string> ResolvePathCandidates(string path);
     bool FileExists(string path);
@@ -47,15 +49,15 @@ public static class Methods
         "window.focus", "ui.invoke", "ui.set_value", "ui.click_element", "ui.act",
         "input.click", "input.type", "input.paste", "input.hotkey", "input.scroll", "input.sequence",
         "app.launch", "clipboard.write", "clipboard.read",
-        "file.list", "file.read", "file.write", "file.patch", "file.delete", "file.move", "file.mkdir",
-        "macro.save", "macro.list", "macro.run", "macro.delete",
-        "shell.exec", "system.shutdown",
+        "file.list", "file.read", "file.search", "doc.read", "file.write", "file.patch", "file.delete", "file.move", "file.mkdir",
+        "macro.save", "macro.list", "macro.run", "macro.delete", "macro.export", "macro.import",
+        "shell.exec", "job.start", "job.status", "job.cancel", "system.shutdown",
     };
 
     /// <summary>Lệnh chỉ đọc: timeout -> not_executed (không có tác dụng phụ).</summary>
     public static readonly HashSet<string> ReadOnly = new(StringComparer.Ordinal)
     {
-        "system.status", "window.list", "ui.tree", "ui.find", "ui.ocr", "screen.capture", "file.list", "file.read", "clipboard.read", "macro.list",
+        "system.status", "window.list", "ui.tree", "ui.find", "ui.ocr", "screen.capture", "file.list", "file.read", "file.search", "doc.read", "clipboard.read", "macro.list", "macro.export", "job.status",
     };
 
     /// <summary>Lệnh thao tác giao diện: bị tạm dừng khi người dùng đang dùng chuột/phím.</summary>
@@ -110,7 +112,15 @@ public static class Methods
                 if (prms["timeout_ms"] is JsonValue tv && tv.TryGetValue<long>(out var ms)) t = Math.Clamp(ms, 1, 120000);
                 return TimeSpan.FromMilliseconds(t + 5000);
             }
+            case "job.start":
+            case "job.status":
+            case "job.cancel":
+                // job.start trả job_id ngay (job chạy nền tối đa 30 phút, không giữ vòng gọi).
+                return TimeSpan.FromSeconds(15);
+            case "doc.read":
+                return TimeSpan.FromSeconds(60);
             case "file.read":
+            case "file.search":
             case "file.write":
             case "file.patch":
             case "file.list":
@@ -235,7 +245,35 @@ public sealed class PolicyEngine
     private static string Short(string? s, int max = 200) =>
         s is null ? "" : (s.Length > max ? s.Substring(0, max) + "…" : s);
 
-    public PolicyDecision Evaluate(string method, JsonObject prms)
+    /// <summary>
+    /// Phân quyền + gắn tên máy đích vào MỌI mô tả CONFIRM ("[Máy: DESKTOP-...] ...")
+    /// để người dùng duyệt đúng máy khi có nhiều máy (nha/cty). Bước con của sequence/macro
+    /// đã gắn sẵn thì không gắn trùng.
+    /// </summary>
+    public PolicyDecision Evaluate(string method, JsonObject prms) =>
+        Evaluate(method, prms, null);
+
+    /// <summary>
+    /// Như Evaluate, cộng cưỡng chế giới hạn phiên (scope thư mục + chỉ đọc, v1.3.0):
+    /// vi phạm giới hạn -> DENY trước mọi phân quyền khác (kể cả CONFIRM).
+    /// </summary>
+    public PolicyDecision Evaluate(string method, JsonObject prms, SessionRestrictions? restrictions)
+    {
+        if (SessionRestrictionPolicy.Check(method, prms, restrictions, _facts) is PolicyDecision restricted)
+            return restricted;
+        var decision = EvaluateCore(method, prms);
+        if (decision.Decision != Decision.Confirm) return decision;
+        string machine = "";
+        try { machine = _facts.MachineName?.Trim() ?? ""; } catch { machine = ""; }
+        if (machine.Length == 0) machine = Environment.MachineName;
+        string prefix = "[Máy: " + machine + "] ";
+        string description = decision.DescriptionVi ?? decision.Reason;
+        if (description.Contains(prefix.Trim(), StringComparison.Ordinal)) return decision;
+        string withMachine = prefix + description;
+        return decision with { Reason = withMachine, DescriptionVi = withMachine };
+    }
+
+    private PolicyDecision EvaluateCore(string method, JsonObject prms)
     {
         switch (method)
         {
@@ -289,6 +327,15 @@ public sealed class PolicyEngine
                     return PolicyDecision.Deny("bad_params", "include_elements phải là kiểu boolean");
                 if (prms["force"] is not null && P.Bool(prms, "force") is null)
                     return PolicyDecision.Deny("bad_params", "force phải là kiểu boolean");
+                if (prms["monitor_index"] is not null &&
+                    (P.Long(prms, "monitor_index") is not long monIdx || monIdx < 0))
+                    return PolicyDecision.Deny("bad_params",
+                        "monitor_index phải là số nguyên >= 0 (xem system.status.monitors)");
+                if (CaptureGeometry.TryParseCropRect(prms, out var cropErr) is null && cropErr.Length > 0)
+                    return PolicyDecision.Deny("bad_params", cropErr);
+                if (prms["hwnd"] is not null && (prms["monitor_index"] is not null || prms["crop_rect"] is not null))
+                    return PolicyDecision.Deny("bad_params",
+                        "Không dùng hwnd chung với monitor_index/crop_rect: chụp cửa sổ (hwnd) hoặc chụp màn hình/vùng cắt (monitor_index/crop_rect).");
                 if (prms["hwnd"] is not null)
                 {
                     if (P.Long(prms, "hwnd") is not long capHwnd)
@@ -521,6 +568,46 @@ public sealed class PolicyEngine
             case "macro.list":
                 return PolicyDecision.Allow();
 
+            case "macro.export":
+            {
+                if (prms["names"] is not null)
+                {
+                    var names = P.StrList(prms, "names");
+                    if (names is null)
+                        return PolicyDecision.Deny("bad_params", "names phải là mảng chuỗi tên macro (rỗng = xuất tất cả).");
+                    foreach (var n in names)
+                        if (MacroStore.ValidateName(n, out var exportNameErr) is null)
+                            return PolicyDecision.Deny("bad_params", exportNameErr);
+                }
+                return PolicyDecision.Allow();
+            }
+
+            case "macro.import":
+            {
+                string? mode = MacroTransfer.NormalizeMode(P.Str(prms, "mode"), out var modeErr);
+                if (mode is null)
+                    return PolicyDecision.Deny("bad_params", modeErr);
+                if (prms["preview"] is not null && P.Bool(prms, "preview") is null)
+                    return PolicyDecision.Deny("bad_params", "preview phải là kiểu boolean.");
+                var items = MacroTransfer.TryParseImport(prms, out var importErr);
+                if (items is null)
+                    return PolicyDecision.Deny("bad_params", importErr);
+                bool previewOnly = P.Bool(prms, "preview") == true;
+                if (!previewOnly && mode == MacroTransfer.ModeOverwrite)
+                {
+                    // Ghi đè macro đã có bắt buộc xác nhận (popup duyệt/confirm_token như mọi CONFIRM).
+                    var conflicts = items
+                        .Where(i => _facts.GetMacroSteps(i.Name) is not null)
+                        .Select(i => i.Name).ToList();
+                    if (conflicts.Count > 0)
+                        return PolicyDecision.Confirm("confirm_required",
+                            "Muse muốn NHẬP macro và GHI ĐÈ " + conflicts.Count + " macro đã có: " +
+                            string.Join(", ", conflicts.Select(c => "\"" + c + "\"")) +
+                            ". Macro cũ sẽ bị thay bằng bản nhập.");
+                }
+                return PolicyDecision.Allow();
+            }
+
             case "macro.delete":
             {
                 if (MacroStore.ValidateName(P.Str(prms, "name"), out var nameErr) is null)
@@ -565,6 +652,28 @@ public sealed class PolicyEngine
             {
                 var path = P.Str(prms, "path");
                 if (PathIsSensitive(path, out var why)) return PolicyDecision.Deny("policy_denied", "Đường dẫn bị cấm: " + why);
+                return PolicyDecision.Allow();
+            }
+
+            case "doc.read":
+            {
+                // Cùng chính sách file.read: đường dẫn nhạy cảm DENY; che nội dung ở executor.
+                var path = P.Str(prms, "path");
+                if (string.IsNullOrWhiteSpace(path)) return PolicyDecision.Deny("bad_params", "Thiếu tham số path");
+                if (PathIsSensitive(path, out var why)) return PolicyDecision.Deny("policy_denied", "Đường dẫn bị cấm: " + why);
+                if (prms["max_pages"] is not null && (P.Long(prms, "max_pages") is not long mp || mp <= 0))
+                    return PolicyDecision.Deny("bad_params", "max_pages phải là số nguyên dương (mặc định 20, trần 100)");
+                if (prms["max_chars"] is not null && (P.Long(prms, "max_chars") is not long mc || mc <= 0))
+                    return PolicyDecision.Deny("bad_params", "max_chars phải là số nguyên dương (trần 200000)");
+                return PolicyDecision.Allow();
+            }
+
+            case "file.search":
+            {
+                var opt = FileSearcher.TryParseParams(prms, DateTimeOffset.UtcNow, out var searchErr);
+                if (opt is null) return PolicyDecision.Deny("bad_params", searchErr);
+                if (PathIsSensitive(opt.Root, out var whyRoot))
+                    return PolicyDecision.Deny("policy_denied", "Thư mục gốc bị cấm: " + whyRoot);
                 return PolicyDecision.Allow();
             }
 
@@ -616,18 +725,43 @@ public sealed class PolicyEngine
             }
 
             case "shell.exec":
+            case "job.start":
             {
+                // job.start nhận command như shell.exec và chịu đúng policy CONFIRM/DENY của shell
+                // (popup duyệt/confirm_token như mọi lệnh CONFIRM). timeout_ms của job là thời gian
+                // chạy tối đa của job nền (trần 30 phút), không phải ngân sách vòng gọi.
                 var argv = P.StrList(prms, "argv");
                 if (argv is null || argv.Count == 0) return PolicyDecision.Deny("bad_params", "Thiếu argv");
+                if (method == "job.start" && prms["timeout_ms"] is not null &&
+                    (P.Long(prms, "timeout_ms") is not long jt || jt <= 0))
+                    return PolicyDecision.Deny("bad_params", "timeout_ms phải là số nguyên dương (trần 1800000 = 30 phút)");
                 var cwd = P.Str(prms, "cwd");
                 if (PathIsSensitive(cwd, out var whyCwd)) return PolicyDecision.Deny("policy_denied", "Thư mục làm việc bị cấm: " + whyCwd);
-                return ShellClassifier.Classify(argv, new ShellClassifier.Context
+                var shellDecision = ShellClassifier.Classify(argv, new ShellClassifier.Context
                 {
                     AgentDirectory = _facts.AgentDirectory,
                     IsAgentSpawnedPid = _facts.IsAgentSpawnedPid,
                     EnvLookup = _facts.GetEnv,
                     Cwd = cwd,
                 });
+                if (method == "job.start" && shellDecision.Decision == Decision.Confirm)
+                {
+                    string desc = "Chạy nền thành job (tối đa 30 phút, hủy bằng job.cancel): " +
+                        (shellDecision.DescriptionVi ?? shellDecision.Reason);
+                    return shellDecision with { Reason = desc, DescriptionVi = desc };
+                }
+                return shellDecision;
+            }
+
+            case "job.status":
+            case "job.cancel":
+            {
+                if (string.IsNullOrWhiteSpace(P.Str(prms, "job_id")))
+                    return PolicyDecision.Deny("bad_params", "Thiếu tham số job_id");
+                if (method == "job.status" && prms["offset"] is not null &&
+                    (P.Long(prms, "offset") is not long off || off < 0))
+                    return PolicyDecision.Deny("bad_params", "offset phải là số nguyên >= 0");
+                return PolicyDecision.Allow();
             }
 
             case "system.shutdown":

@@ -170,7 +170,8 @@ public static class AuditSanitizer
                 (method == "ui.set_value" && k == "value") ||
                 (method == "ui.act" && k == "value") ||
                 (method == "file.write" && k == "content") ||
-                (method == "file.patch" && k is "old_text" or "new_text");
+                (method == "file.patch" && k is "old_text" or "new_text") ||
+                (method == "file.search" && k == "content_query");
             if (redactLength)
             {
                 int len = v is JsonValue jv && jv.TryGetValue<string>(out var s) ? s.Length : (v?.ToJsonString().Length ?? 0);
@@ -180,6 +181,21 @@ public static class AuditSanitizer
             if (k == "confirm_token")
             {
                 o["confirm_token_present"] = true;
+                continue;
+            }
+            if (method == "macro.import" && k is "macros" or "data")
+            {
+                // Payload nhập chứa steps (có thể có text gõ nhạy cảm): nhật ký chỉ ghi tên + số macro.
+                var names = new JsonArray();
+                JsonNode? node = k == "macros" ? null : v;
+                JsonArray? arr = k == "macros" ? v as JsonArray
+                    : (node as JsonObject)?["macros"] as JsonArray;
+                if (arr is not null)
+                    foreach (var item in arr)
+                        if (item is JsonObject mo && P.Str(mo, "name") is string mn)
+                            names.Add(mn);
+                o["macro_names"] = names;
+                o["macro_count"] = arr?.Count ?? 0;
                 continue;
             }
             if ((method == "input.sequence" || method == "macro.save") && k == "steps" && v is JsonArray rawSteps)

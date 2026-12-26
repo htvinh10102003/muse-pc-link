@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO.Compression;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
@@ -67,6 +68,16 @@ internal static class Program
         Run("v1.2.0 UpdateCheck: so version, parse release, tối đa 1 lần/ngày", TestUpdateCheck);
         Run("v1.2.0 JournalHistory: gộp intent/result, không lộ params", TestJournalHistory);
         Run("v1.2.0 Policy macro/file.patch: confirm nhất quán file.write, fingerprint gắn băm macro", TestMacroAndPatchPolicy);
+        Run("v1.2.1 SnapshotDiff: cùng màn hình gửi diff, đổi cửa sổ/thay đổi lớn gửi full, đo byte", TestSnapshotDiff);
+        Run("v1.3.0 file.search + CONFIRM tên máy: glob/ngày/nội dung CSV, bỏ hệ thống/nhạy cảm, [Máy: ...]", TestFileSearchAndConfirmMachine);
+        Run("v1.3.0 cụm B keep-awake: config mặc định bật, lưu/đọc keep_awake cạnh exe", TestKeepAwakeConfig);
+        Run("v1.3.0 cụm B popup duyệt CONFIRM: duyệt chạy luôn/từ chối/hết giờ/không hiện được->token/bận", TestConfirmPopupFlow);
+        Run("v1.3.0 cụm B async jobs: start/status log offset/cancel/giới hạn đồng thời/tự hủy hết giờ/policy", TestAsyncJobs);
+        Run("v1.3.0 cụm B doc.read: DOCX đoạn+bảng, PDF Flate Tj/TJ/ToUnicode/trang/ký tự/scan/mã hóa", TestDocRead);
+        Run("v1.3.0 cụm C macro export/import: preview/skip/overwrite-confirm/rename/validate/giới hạn", TestMacroTransfer);
+        Run("v1.3.0 cụm C scope + read-only: mã phiên, DENY ngoài scope/chỉ đọc, tương thích mã cũ", TestSessionRestrictions);
+        Run("v1.3.0 cụm C capture đa màn hình/crop: resolve monitor, crop ngoài biên, policy validate", TestCaptureGeometry);
+        Run("v1.3.0 cụm C cập nhật trong app: asset release, checksums SHA-256, sao lưu cấu hình", TestUpdateInstall);
         Run("Interop C# Core <-> Python Bridge: khóa/phiên 0600, SessionCode & CommandProcessor xác minh phong bì Python", TestPythonBridgeInteropWithoutNetwork);
 
         Console.WriteLine($"=== Tổng kết: {_passed} PASS, {_failed} FAIL ===");
@@ -2514,6 +2525,43 @@ internal static class Program
         AssertEq(2, count, "MaskJsonStrings phải che 2 chỗ");
         Assert(!node!.ToJsonString().Contains("112233"), "JSON không còn OTP gốc");
 
+        // v1.3.0 nhãn [REDACTED:TYPE] + Luhn: thẻ thật (Luhn hợp lệ) bị che,
+        // mã đơn/mã vạch dài không qua Luhn KHÔNG bị che (false positive).
+        AssertEq("[REDACTED:API_KEY]", SensitiveTextMasker.MaskedApiKey, "Nhãn API_KEY");
+        AssertEq("[REDACTED:JWT]", SensitiveTextMasker.MaskedJwt, "Nhãn JWT");
+        AssertEq("[REDACTED:CARD]", SensitiveTextMasker.MaskedCard, "Nhãn CARD");
+        AssertEq("[REDACTED:OTP]", SensitiveTextMasker.MaskedOtp, "Nhãn OTP");
+        Assert(SensitiveTextMasker.IsLuhnValid("4111 1111 1111 1111"), "Visa test qua Luhn");
+        Assert(SensitiveTextMasker.IsLuhnValid("378282246310005"), "Amex test qua Luhn");
+        foreach (var notCard in new[]
+        {
+            "mã đơn 1234567890123456 đã giao",
+            "mã vạch 8938501234567",
+            "vận đơn 2026122600012345",
+            "mã đơn 1234 5678 9012 3456",
+            "SĐT +84 901 234 567 8901",
+        })
+        {
+            AssertEq(notCard, SensitiveTextMasker.Mask(notCard), "Không che nhầm mã đơn/mã vạch: " + notCard);
+        }
+        Assert(SensitiveTextMasker.Mask("thẻ 6011111111111117").Contains("[REDACTED:CARD]"),
+            "Discover test (Luhn hợp lệ) phải che");
+
+        // v1.3.0 thư mục tin cậy: parse mảng/object, hỏng -> rỗng, khớp theo đoạn đường dẫn
+        var trusted = TrustedFolders.Parse("[\"C:\\\\Work\\\\tin-cay\", \"D:\\\\BaoCao\"]");
+        AssertEq(2, trusted.Count, "Parse mảng trusted-folders");
+        Assert(TrustedFolders.IsTrusted(@"C:\Work\tin-cay\don.csv", trusted), "File trong thư mục tin cậy");
+        Assert(TrustedFolders.IsTrusted(@"c:/work/TIN-CAY/sub/a.txt", trusted), "Không phân biệt hoa thường/dấu gạch");
+        Assert(!TrustedFolders.IsTrusted(@"C:\Work\tin-cay2\a.txt", trusted), "Tiền tố giống nhưng khác đoạn thì không tin cậy");
+        Assert(!TrustedFolders.IsTrusted(@"C:\Work\khac\a.txt", trusted), "Ngoài thư mục tin cậy");
+        AssertEq(1, TrustedFolders.Parse("{\"folders\":[\"C:\\\\X\"]}").Count, "Parse dạng object folders");
+        AssertEq(1, TrustedFolders.Parse("{\"trusted_folders\":[\"C:\\\\X\"]}").Count, "Parse dạng object trusted_folders");
+        AssertEq(0, TrustedFolders.Parse("[]").Count, "Mặc định rỗng = không tin cậy thư mục nào");
+        AssertEq(0, TrustedFolders.Parse("{json hỏng").Count, "File hỏng -> rỗng (fail-closed)");
+        AssertEq(0, TrustedFolders.Parse(null).Count, "Thiếu file -> rỗng");
+        AssertEq(0, TrustedFolders.LoadFromFile(Path.Combine(Path.GetTempPath(), "khong-co-" + Guid.NewGuid().ToString("N") + ".json")).Count,
+            "LoadFromFile thiếu file -> rỗng");
+
         // Cửa sổ quản lý mật khẩu theo process/title
         Assert(PasswordManagerWindow.IsPasswordManager("1Password", "1Password"), "1Password process");
         Assert(PasswordManagerWindow.IsPasswordManager("KeePassXC.exe", "Database.kdbx"), "KeePassXC process");
@@ -2776,6 +2824,7 @@ internal static class Program
     private sealed class FakePolicyFacts : IPolicyFacts
     {
         public string AgentDirectory { get; init; } = @"C:\Program Files\MusePCLink";
+        public string MachineName { get; set; } = "DESKTOP-TEST01";
         public HashSet<string> ExistingFiles { get; } = new(StringComparer.Ordinal);
         public HashSet<string> ExistingDirs { get; } = new(StringComparer.Ordinal);
         public HashSet<int> AgentPids { get; } = new();
@@ -2810,6 +2859,1072 @@ internal static class Program
         public long WindowAtPoint(int x, int y) => PointWindows.TryGetValue((x, y), out var h) ? h : 0;
     }
 
+
+    private static void TestSnapshotDiff()
+    {
+        static string Lines(int startId, IEnumerable<string> names) =>
+            string.Join('\n', names.Select((n, i) => $"#e{startId + i} [Text] \"{n}\" @({100 + i},200)"));
+        var baseNames = Enumerable.Range(1, 60).Select(i => $"Mục {i}").ToList();
+        string fullText = Lines(1, baseNames) + "\n#e99 [Text] \"\uE001\" @(40,150)";
+
+        // Lần đầu -> full, bỏ dòng biểu tượng thuần
+        var first = SnapshotDiff.Decide(null, 111, "Zalo", "Zalo", fullText);
+        Assert(first.Mode == "full", "Lần đầu phải full");
+        Assert(!first.Text.Contains("\uE001"), "Full bỏ dòng biểu tượng thuần");
+        Assert(first.NewState.Lines.Count == 60, "Full giữ 60 dòng nội dung");
+
+        // Cùng cửa sổ, đổi 5 dòng (id mới) -> diff chỉ dòng mới + ngữ cảnh cửa sổ
+        var changedNames = baseNames.Take(55).Concat(new[] { "Tin mới 1", "Tin mới 2", "Tin mới 3", "Tin mới 4", "Tin mới 5" }).ToList();
+        string changedText = Lines(500, changedNames);
+        var diff = SnapshotDiff.Decide(first.NewState, 111, "Zalo", "Zalo", changedText);
+        Assert(diff.Mode == "diff", "Cùng màn hình thay đổi ít phải diff");
+        Assert(diff.AddedCount == 5 && diff.RemovedCount == 5, "Đếm thêm/bớt đúng");
+        Assert(diff.Text.Contains("[Window]") && diff.Text.Contains("Tin mới 5"), "Diff có ngữ cảnh + dòng mới");
+        Assert(!diff.Text.Contains("Mục 1\""), "Diff không gửi lại dòng cũ");
+        int fullBytes = Encoding.UTF8.GetByteCount(changedText);
+        int diffBytes = Encoding.UTF8.GetByteCount(diff.Text);
+        Console.WriteLine($"    [đo] snapshot 60 dòng đổi 5: full={fullBytes} byte, diff={diffBytes} byte, giảm {100.0 * (1 - (double)diffBytes / fullBytes):F1}%");
+        Assert(diffBytes < fullBytes / 3, "Diff nhỏ hơn 1/3 full");
+
+        // Không đổi gì -> diff rỗng ngoài ngữ cảnh
+        var same = SnapshotDiff.Decide(first.NewState, 111, "Zalo", "Zalo", Lines(900, baseNames));
+        Assert(same.Mode == "diff" && same.AddedCount == 0 && same.RemovedCount == 0, "Không đổi -> diff 0 dòng");
+
+        // Đổi cửa sổ/app -> full
+        var otherWindow = SnapshotDiff.Decide(first.NewState, 222, "chrome", "Chrome", changedText);
+        Assert(otherWindow.Mode == "full" && otherWindow.ForegroundChanged, "Đổi cửa sổ phải full");
+        var otherAppSameHwnd = SnapshotDiff.Decide(first.NewState, 111, "chrome", "Chrome", changedText);
+        Assert(otherAppSameHwnd.Mode == "full", "Đổi app phải full");
+
+        // Thay đổi lớn vượt ngưỡng -> full
+        var bigNames = Enumerable.Range(101, 60).Select(i => $"Khác {i}").ToList();
+        var big = SnapshotDiff.Decide(first.NewState, 111, "Zalo", "Zalo", Lines(1, bigNames));
+        Assert(big.Mode == "full", "Thay đổi lớn phải full");
+
+        // Ép chế độ
+        Assert(SnapshotDiff.Decide(first.NewState, 111, "Zalo", "Zalo", changedText, "full").Mode == "full", "Ép full");
+        Assert(SnapshotDiff.Decide(first.NewState, 111, "Zalo", "Zalo", Lines(1, bigNames), "diff").Mode == "diff", "Ép diff");
+        Assert(SnapshotDiff.IsIconOnlyLine("#e1 [Text] \"\uE002\" @(1,2)"), "Dòng biểu tượng thuần");
+        Assert(!SnapshotDiff.IsIconOnlyLine("#e1 [Edit] \"\" id=\"search\" @(1,2)"), "Dòng có id giữ lại");
+        Assert(!SnapshotDiff.IsIconOnlyLine("#e1 [Edit] \"\" val=\"hello\" @(1,2)"), "Dòng có val chữ giữ lại");
+    }
+
+    // =========================================================================
+    // v1.3.0: file.search + CONFIRM kèm tên máy
+    // =========================================================================
+    private static void TestFileSearchAndConfirmMachine()
+    {
+        // CONFIRM luôn nêu tên máy đích, kể cả shell/hotkey/sequence/macro (không gắn trùng)
+        var facts = new FakePolicyFacts { MachineName = "PC-NHA-01" };
+        facts.ExistingFiles.Add(PathRules.Normalize(@"C:\Work\existing.txt"));
+        var policy = new PolicyEngine(facts);
+        foreach (var (method, prms) in new (string, JsonObject)[]
+        {
+            ("file.delete", new JsonObject { ["path"] = @"C:\Work\existing.txt" }),
+            ("file.write", new JsonObject { ["path"] = @"C:\Work\existing.txt", ["content"] = "x" }),
+            ("clipboard.read", new JsonObject()),
+            ("system.shutdown", new JsonObject { ["action"] = "restart" }),
+            ("shell.exec", new JsonObject { ["argv"] = new JsonArray("del", @"C:\Work\x.txt") }),
+            ("input.hotkey", new JsonObject { ["keys"] = new JsonArray("alt", "f4") }),
+            ("input.sequence", new JsonObject
+            {
+                ["steps"] = JsonNode.Parse("[{\"action\":\"hotkey\",\"keys\":[\"alt\",\"f4\"]}]"),
+            }),
+        })
+        {
+            var d = policy.Evaluate(method, prms);
+            AssertEq(Decision.Confirm, d.Decision, method + " phải CONFIRM");
+            Assert((d.DescriptionVi ?? "").Contains("[Máy: PC-NHA-01]"),
+                method + " mô tả CONFIRM phải nêu tên máy: " + d.DescriptionVi);
+            AssertEq(d.DescriptionVi, d.Reason, method + " Reason = DescriptionVi");
+            int occurrences = (d.DescriptionVi ?? "").Split("[Máy:").Length - 1;
+            AssertEq(1, occurrences, method + " không gắn tên máy trùng");
+        }
+        facts.Macros["đóng"] = (JsonArray)JsonNode.Parse("[{\"action\":\"hotkey\",\"keys\":[\"alt\",\"f4\"]}]")!;
+        var macroConfirm = policy.Evaluate("macro.run", new JsonObject { ["name"] = "đóng" });
+        Assert((macroConfirm.DescriptionVi ?? "").Contains("[Máy: PC-NHA-01]"),
+            "macro.run CONFIRM nêu tên máy: " + macroConfirm.DescriptionVi);
+
+        // Policy file.search: thiếu root/pattern chứa dấu gạch/ngày xấu -> bad_params; root nhạy cảm -> deny
+        AssertEq("bad_params", policy.Evaluate("file.search", new JsonObject()).Code, "file.search thiếu root");
+        AssertEq("bad_params", policy.Evaluate("file.search",
+            new JsonObject { ["root"] = @"C:\Work", ["pattern"] = @"sub\*.csv" }).Code, "pattern chứa dấu gạch");
+        AssertEq("bad_params", policy.Evaluate("file.search",
+            new JsonObject { ["root"] = @"C:\Work", ["modified_after"] = "hôm qua" }).Code, "ngày xấu");
+        AssertEq(Decision.Deny, policy.Evaluate("file.search",
+            new JsonObject { ["root"] = @"C:\Users\me\.ssh" }).Decision, "root .ssh bị cấm");
+        AssertEq(Decision.Allow, policy.Evaluate("file.search",
+            new JsonObject { ["root"] = @"C:\Work", ["pattern"] = "*.csv", ["within_days"] = 7 }).Decision,
+            "file.search hợp lệ được phép");
+        Assert(Methods.All.Contains("file.search") && Methods.ReadOnly.Contains("file.search"),
+            "file.search thuộc danh mục method chỉ đọc");
+
+        // Tìm thật trên cây thư mục tạm
+        string dir = Path.Combine(Path.GetTempPath(), "muse-search-test-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(Path.Combine(dir, "sub"));
+        Directory.CreateDirectory(Path.Combine(dir, "Windows"));
+        Directory.CreateDirectory(Path.Combine(dir, ".ssh"));
+        try
+        {
+            var now = DateTimeOffset.UtcNow;
+            void WriteFile(string rel, string content, double daysAgo)
+            {
+                string full = Path.Combine(dir, rel);
+                File.WriteAllText(full, content, new UTF8Encoding(false));
+                File.SetLastWriteTimeUtc(full, now.AddDays(-daysAgo).UtcDateTime);
+            }
+            WriteFile("bao-cao-1.csv", "ma,ten\nAME2001,Váy hoa\nAME2002,Áo\n", 1);
+            WriteFile("bao-cao-cu.csv", "ma,ten\nAME2001,Váy cũ\n", 40);
+            WriteFile(Path.Combine("sub", "don-hang.csv"), "ma\nXYZ999\n", 2);
+            WriteFile(Path.Combine("sub", "ghi-chu.txt"), "thẻ 4111111111111111 và AME2001\n", 1);
+            WriteFile("anh.png", "AME2001", 1);
+            WriteFile(Path.Combine("Windows", "he-thong.csv"), "AME2001\n", 1);
+            WriteFile(Path.Combine(".ssh", "khoa.csv"), "AME2001\n", 1);
+            WriteFile("lon.csv", "AME2001 " + new string('x', 5000), 1);
+
+            bool Sensitive(string path) => PathRules.IsSensitive(path, @"C:\Program Files\MusePCLink", out _);
+
+            // Glob + đệ quy, bỏ Windows/.ssh
+            var opt = FileSearcher.TryParseParams(
+                new JsonObject { ["root"] = dir, ["pattern"] = "*.csv" }, now, out var err1);
+            Assert(opt is not null, "Parse file.search: " + err1);
+            var res = FileSearcher.Search(opt!, Sensitive);
+            var names = ((JsonArray)res["results"]!).Select(r => r!["name"]!.GetValue<string>()).ToList();
+            Assert(names.Contains("bao-cao-1.csv") && names.Contains("don-hang.csv"),
+                "Glob đệ quy tìm thấy CSV: " + string.Join(",", names));
+            Assert(!names.Contains("he-thong.csv"), "Bỏ qua thư mục hệ thống Windows");
+            Assert(!names.Contains("khoa.csv"), "Bỏ qua thư mục nhạy cảm .ssh");
+            Assert(res["skipped_system"]!.GetValue<int>() >= 1 && res["skipped_sensitive"]!.GetValue<int>() >= 1,
+                "Đếm skipped system/sensitive");
+            var first = ((JsonArray)res["results"]!)[0]!;
+            Assert(first["path"] is not null && first["size"] is not null && first["modified_utc"] is not null,
+                "Kết quả gồm path/size/modified_utc");
+
+            // Lọc ngày: within_days=7 loại file cũ 40 ngày
+            var optWeek = FileSearcher.TryParseParams(
+                new JsonObject { ["root"] = dir, ["pattern"] = "bao-cao-*.csv", ["within_days"] = 7 }, now, out _)!;
+            var weekNames = ((JsonArray)FileSearcher.Search(optWeek, Sensitive)["results"]!)
+                .Select(r => r!["name"]!.GetValue<string>()).ToList();
+            Assert(weekNames.Contains("bao-cao-1.csv") && !weekNames.Contains("bao-cao-cu.csv"),
+                "within_days lọc file cũ: " + string.Join(",", weekNames));
+
+            // Tìm nội dung CSV/text: khớp dòng, che thẻ trong snippet, file .png/lớn bị bỏ
+            var optContent = FileSearcher.TryParseParams(new JsonObject
+            {
+                ["root"] = dir, ["content_query"] = "ame2001", ["max_content_bytes"] = 1024,
+            }, now, out _)!;
+            var contentRes = FileSearcher.Search(optContent, Sensitive);
+            var contentNames = ((JsonArray)contentRes["results"]!)
+                .Select(r => r!["name"]!.GetValue<string>()).ToList();
+            Assert(contentNames.Contains("bao-cao-1.csv") && contentNames.Contains("ghi-chu.txt"),
+                "Tìm nội dung không phân biệt hoa thường: " + string.Join(",", contentNames));
+            Assert(!contentNames.Contains("anh.png"), "File nhị phân không quét nội dung");
+            Assert(!contentNames.Contains("lon.csv"), "File vượt max_content_bytes bị bỏ qua");
+            Assert(contentRes["skipped_large_content"]!.GetValue<int>() >= 1, "Đếm skipped_large_content");
+            var noteHit = ((JsonArray)contentRes["results"]!)
+                .First(r => r!["name"]!.GetValue<string>() == "ghi-chu.txt")!;
+            Assert(noteHit["match_line"]!.GetValue<string>().Contains("[REDACTED:CARD]"),
+                "Dòng khớp che số thẻ: " + noteHit["match_line"]);
+            Assert(!noteHit["match_line"]!.GetValue<string>().Contains("4111111111111111"),
+                "Snippet không lộ số thẻ gốc");
+            AssertEq(1, noteHit["match_line_number"]!.GetValue<int>(), "Số dòng khớp");
+
+            // Thư mục tin cậy: snippet không che
+            var trustedRes = FileSearcher.Search(optContent, Sensitive, _ => true);
+            var trustedHit = ((JsonArray)trustedRes["results"]!)
+                .First(r => r!["name"]!.GetValue<string>() == "ghi-chu.txt")!;
+            Assert(trustedHit["match_line"]!.GetValue<string>().Contains("4111111111111111"),
+                "Thư mục tin cậy: dòng khớp không che");
+
+            // Giới hạn kết quả + không đệ quy
+            var optLimit = FileSearcher.TryParseParams(
+                new JsonObject { ["root"] = dir, ["pattern"] = "*.csv", ["max_results"] = 2 }, now, out _)!;
+            var limitRes = FileSearcher.Search(optLimit, Sensitive);
+            AssertEq(2, limitRes["count"]!.GetValue<int>(), "max_results giới hạn số kết quả");
+            Assert(limitRes["truncated"]!.GetValue<bool>(), "truncated khi còn kết quả nữa");
+            var optFlat = FileSearcher.TryParseParams(new JsonObject
+            {
+                ["root"] = dir, ["pattern"] = "*.csv", ["recursive"] = false,
+            }, now, out _)!;
+            var flatNames = ((JsonArray)FileSearcher.Search(optFlat, Sensitive)["results"]!)
+                .Select(r => r!["name"]!.GetValue<string>()).ToList();
+            Assert(!flatNames.Contains("don-hang.csv"), "recursive=false không vào thư mục con");
+
+            // Trần max_results 500 + glob ?
+            var optCap = FileSearcher.TryParseParams(
+                new JsonObject { ["root"] = dir, ["max_results"] = 9999 }, now, out _)!;
+            AssertEq(500, optCap.MaxResults, "max_results kẹp trần 500");
+            Assert(FileSearcher.GlobMatch("bao-cao-?.csv", "bao-cao-1.csv"), "Glob ?");
+            Assert(!FileSearcher.GlobMatch("*.csv", "a.txt"), "Glob không khớp đuôi khác");
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    // =========================================================================
+    // v1.3.0 cụm B (5): keep-awake config
+    // =========================================================================
+    private static void TestKeepAwakeConfig()
+    {
+        Assert(new AgentConfig().KeepAwake, "keep_awake mặc định bật");
+        string dir = Path.Combine(Path.GetTempPath(), "muse-keepawake-test-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            string path = Path.Combine(dir, "config.json");
+            // Config cũ chưa có keep_awake -> mặc định bật (không đổi hành vi máy đã cài)
+            File.WriteAllText(path, "{\"port\":47631,\"onboarding_done\":true}", new UTF8Encoding(false));
+            Assert(AgentConfig.Load(path).KeepAwake, "Config cũ thiếu keep_awake -> mặc định bật");
+            // Tắt trong app -> lưu cạnh exe -> đọc lại vẫn tắt
+            var cfg = AgentConfig.Load(path);
+            cfg.KeepAwake = false;
+            cfg.Save(path);
+            Assert(File.ReadAllText(path).Contains("\"keep_awake\": false"), "config.json ghi keep_awake=false");
+            Assert(!AgentConfig.Load(path).KeepAwake, "Đọc lại keep_awake=false");
+            cfg.KeepAwake = true;
+            cfg.Save(path);
+            Assert(AgentConfig.Load(path).KeepAwake, "Đọc lại keep_awake=true");
+        }
+        finally { Directory.Delete(dir, recursive: true); }
+    }
+
+    // =========================================================================
+    // v1.3.0 cụm B (6): popup duyệt CONFIRM qua CommandProcessor
+    // =========================================================================
+    private sealed class FakePrompter : IConfirmPrompter
+    {
+        public ConfirmPromptOutcome Next = ConfirmPromptOutcome.Approved;
+        public ConfirmPromptRequest? LastRequest;
+        public int Calls;
+        public ManualResetEventSlim? BlockUntil;
+        public ManualResetEventSlim Entered = new(false);
+
+        public ConfirmPromptOutcome Prompt(ConfirmPromptRequest request, CancellationToken ct)
+        {
+            Interlocked.Increment(ref Calls);
+            LastRequest = request;
+            Entered.Set();
+            BlockUntil?.Wait(TimeSpan.FromSeconds(10), ct);
+            return Next;
+        }
+    }
+
+    private static (string Sid, byte[] Seed, byte[] Pub, byte[] Secret) OpenHarnessSession(ProcessorHarness h)
+    {
+        var (seed, pub) = Ed25519.GenerateKeyPair();
+        var code = h.Sessions.GetPendingCode()!;
+        return (Guid.NewGuid().ToString(), seed, pub, code.Secret);
+    }
+
+    private static void TestConfirmPopupFlow()
+    {
+        // Duyệt tại popup: chạy luôn trong cùng vòng gọi, không cần confirm_token
+        var prompter = new FakePrompter { Next = ConfirmPromptOutcome.Approved };
+        using (var h = new ProcessorHarness(prompter))
+        {
+            var (sid, seed, pub, secret) = OpenHarnessSession(h);
+            string req = BuildSignedEnvelope(seed, pub, secret, "pop-1", "file.delete",
+                new JsonObject { ["path"] = @"C:\Work\report.txt" }, sid, 1,
+                h.Clock.UtcNow.AddMinutes(11), first: true);
+            var res = JsonNode.Parse(h.Processor.Process(req, "100.64.0.5"))!.AsObject();
+            AssertEq("done", res["outcome"]!.GetValue<string>(), "Duyệt popup -> done ngay");
+            AssertEq(1, h.ExecCalls, "Executor chạy đúng 1 lần sau duyệt popup");
+            AssertEq(1, prompter.Calls, "Popup hiện đúng 1 lần");
+            Assert(prompter.LastRequest!.Description.Contains("[Máy:"), "Popup mô tả kèm tên máy: " + prompter.LastRequest.Description);
+            Assert(prompter.LastRequest.ExpiresAt - h.Clock.UtcNow == TimeSpan.FromMinutes(10),
+                "Đếm ngược popup khớp hạn confirm 10 phút");
+        }
+
+        // Từ chối / hết giờ: hủy, lỗi rõ, executor không chạy
+        foreach (var (outcome, code) in new[]
+        {
+            (ConfirmPromptOutcome.Denied, "confirm_denied"),
+            (ConfirmPromptOutcome.TimedOut, "confirm_timeout"),
+        })
+        {
+            var p2 = new FakePrompter { Next = outcome };
+            using var h = new ProcessorHarness(p2);
+            var (sid, seed, pub, secret) = OpenHarnessSession(h);
+            string req = BuildSignedEnvelope(seed, pub, secret, "pop-x", "file.delete",
+                new JsonObject { ["path"] = @"C:\Work\report.txt" }, sid, 1,
+                h.Clock.UtcNow.AddMinutes(11), first: true);
+            var res = JsonNode.Parse(h.Processor.Process(req, "100.64.0.5"))!.AsObject();
+            AssertEq(code, res["error"]!["code"]!.GetValue<string>(), outcome + " -> " + code);
+            AssertEq(0, h.ExecCalls, outcome + " thì executor không chạy");
+        }
+
+        // Popup không hiện được (người dùng vắng mặt/máy khóa): quay về need_confirm + token như cũ
+        var p3 = new FakePrompter { Next = ConfirmPromptOutcome.Unavailable };
+        using (var h = new ProcessorHarness(p3))
+        {
+            var (sid, seed, pub, secret) = OpenHarnessSession(h);
+            string req1 = BuildSignedEnvelope(seed, pub, secret, "pop-u1", "file.delete",
+                new JsonObject { ["path"] = @"C:\Work\report.txt" }, sid, 1,
+                h.Clock.UtcNow.AddMinutes(11), first: true);
+            var res1 = JsonNode.Parse(h.Processor.Process(req1, "100.64.0.5"))!.AsObject();
+            AssertEq("need_confirm", res1["outcome"]!.GetValue<string>(), "Popup unavailable -> need_confirm cũ");
+            string token = res1["result"]!["confirm_token"]!.GetValue<string>();
+            string req2 = BuildSignedEnvelope(seed, null, null, "pop-u2", "file.delete",
+                new JsonObject { ["path"] = @"C:\Work\report.txt", ["confirm_token"] = token }, sid, 2,
+                h.Clock.UtcNow.AddMinutes(11), first: false);
+            var res2 = JsonNode.Parse(h.Processor.Process(req2, "100.64.0.5"))!.AsObject();
+            AssertEq("done", res2["outcome"]!.GetValue<string>(), "confirm_token cũ vẫn chạy");
+            AssertEq(1, p3.Calls, "Có confirm_token thì không hiện popup nữa");
+        }
+
+        // Một popup tại một thời điểm + không treo server: lệnh thường vẫn chạy trong lúc chờ,
+        // lệnh CONFIRM thứ hai nhận confirm_busy rõ ràng.
+        var p4 = new FakePrompter { Next = ConfirmPromptOutcome.Approved, BlockUntil = new ManualResetEventSlim(false) };
+        using (var h = new ProcessorHarness(p4))
+        {
+            var (sid, seed, pub, secret) = OpenHarnessSession(h);
+            string req1 = BuildSignedEnvelope(seed, pub, secret, "pop-b1", "file.delete",
+                new JsonObject { ["path"] = @"C:\Work\a.txt" }, sid, 1,
+                h.Clock.UtcNow.AddMinutes(11), first: true);
+            var firstTask = Task.Run(() => h.Processor.Process(req1, "100.64.0.5"));
+            Assert(p4.Entered.Wait(TimeSpan.FromSeconds(5)), "Popup thứ nhất đã hiện và đang chờ");
+
+            string reqStatus = BuildSignedEnvelope(seed, null, null, "pop-b2", "window.list",
+                new JsonObject(), sid, 2, h.Clock.UtcNow.AddMinutes(11), first: false);
+            var resStatus = JsonNode.Parse(h.Processor.Process(reqStatus, "100.64.0.5"))!.AsObject();
+            AssertEq("done", resStatus["outcome"]!.GetValue<string>(), "Lệnh thường chạy trong lúc chờ popup");
+
+            string req2 = BuildSignedEnvelope(seed, null, null, "pop-b3", "file.delete",
+                new JsonObject { ["path"] = @"C:\Work\b.txt" }, sid, 3,
+                h.Clock.UtcNow.AddMinutes(11), first: false);
+            var res2 = JsonNode.Parse(h.Processor.Process(req2, "100.64.0.5"))!.AsObject();
+            AssertEq("confirm_busy", res2["error"]!["code"]!.GetValue<string>(), "CONFIRM thứ hai -> confirm_busy");
+            AssertEq(1, p4.Calls, "Không hiện popup thứ hai");
+
+            p4.BlockUntil.Set();
+            var res1 = JsonNode.Parse(firstTask.Wait(TimeSpan.FromSeconds(5))
+                ? firstTask.Result
+                : throw new InvalidOperationException("Vòng gọi chờ popup không kết thúc"))!.AsObject();
+            AssertEq("done", res1["outcome"]!.GetValue<string>(), "Duyệt xong lệnh đầu chạy");
+        }
+    }
+
+    // =========================================================================
+    // v1.3.0 cụm B (7): async jobs
+    // =========================================================================
+    private static JsonObject WaitJobState(JobManager jobs, string jobId, string wanted, int timeoutMs = 15000)
+    {
+        var sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < timeoutMs)
+        {
+            var st = jobs.Status(jobId, 0);
+            if (st["state"]!.GetValue<string>() == wanted) return st;
+            Thread.Sleep(50);
+        }
+        var last = jobs.Status(jobId, 0);
+        throw new InvalidOperationException(
+            $"Job {jobId} không về trạng thái {wanted} sau {timeoutMs}ms (đang {last["state"]}, log: {last["log"]})");
+    }
+
+    private static void TestAsyncJobs()
+    {
+        // Policy: job.start như shell.exec (CONFIRM/DENY), job.status/cancel cần job_id
+        var policy = new PolicyEngine(new FakePolicyFacts());
+        AssertEq(Decision.Confirm, policy.Evaluate("job.start",
+            new JsonObject { ["argv"] = new JsonArray("del", @"C:\Work\x.txt") }).Decision,
+            "job.start lệnh xóa phải CONFIRM như shell");
+        Assert((policy.Evaluate("job.start",
+            new JsonObject { ["argv"] = new JsonArray("del", @"C:\Work\x.txt") }).DescriptionVi ?? "")
+            .Contains("Chạy nền"), "Mô tả CONFIRM job.start nói rõ chạy nền");
+        AssertEq(Decision.Deny, policy.Evaluate("job.start",
+            new JsonObject { ["argv"] = new JsonArray("rundll32", "x") }).Decision,
+            "job.start lệnh cấm phải DENY như shell");
+        AssertEq(Decision.Allow, policy.Evaluate("job.start",
+            new JsonObject { ["argv"] = new JsonArray("git", "status") }).Decision,
+            "job.start lệnh thường được phép");
+        AssertEq("bad_params", policy.Evaluate("job.status", new JsonObject()).Code, "job.status thiếu job_id");
+        AssertEq("bad_params", policy.Evaluate("job.cancel", new JsonObject()).Code, "job.cancel thiếu job_id");
+        Assert(Methods.All.Contains("job.start") && Methods.All.Contains("job.status") && Methods.All.Contains("job.cancel"),
+            "job.* thuộc danh mục method");
+
+        var auditEvents = new List<string>();
+        using var jobs = new JobManager(onAudit: (evt, fields) =>
+        {
+            lock (auditEvents) auditEvents.Add(evt + ":" + fields["job_id"]!.GetValue<string>());
+        });
+
+        // Chạy thật: stdout+stderr gộp có đánh dấu, exit_code, đọc log theo offset
+        var started = jobs.Start(
+            new[] { "sh", "-c", "echo dong-mot; echo dong-loi 1>&2; echo dong-hai; exit 3" },
+            cwd: null, timeoutMs: null, sessionId: "test-session");
+        string jobId = started["job_id"]!.GetValue<string>();
+        Assert(jobId.StartsWith("job_", StringComparison.Ordinal), "job_id có tiền tố job_");
+        var done = WaitJobState(jobs, jobId, "failed");
+        AssertEq(3, done["exit_code"]!.GetValue<int>(), "exit_code của job");
+        string log = done["log"]!.GetValue<string>();
+        Assert(log.Contains("[stdout] dong-mot") && log.Contains("[stderr] dong-loi") && log.Contains("[stdout] dong-hai"),
+            "Log gộp stdout/stderr có đánh dấu: " + log);
+        long next = done["next_offset"]!.GetValue<long>();
+        Assert(next == done["log_total_bytes"]!.GetValue<long>() && next > 0, "next_offset = tổng log khi đọc hết");
+        var tail = jobs.Status(jobId, next);
+        AssertEq("", tail["log"]!.GetValue<string>(), "Đọc từ next_offset -> log rỗng");
+        var mid = jobs.Status(jobId, 9);
+        Assert(mid["offset"]!.GetValue<long>() == 9 && mid["log"]!.GetValue<string>().Length < log.Length,
+            "Đọc log từ offset giữa chừng");
+        lock (auditEvents)
+            Assert(auditEvents.Contains("job_start:" + jobId) && auditEvents.Contains("job_done:" + jobId),
+                "Audit ghi job_start/job_done kèm job_id: " + string.Join(",", auditEvents));
+
+        // Cancel giết cây tiến trình
+        var sleep = jobs.Start(new[] { "sh", "-c", "sleep 30" }, null, null, "test-session");
+        string sleepId = sleep["job_id"]!.GetValue<string>();
+        var cancelled = jobs.Cancel(sleepId);
+        Assert(cancelled["cancelled"]!.GetValue<bool>(), "job.cancel báo cancelled=true");
+        WaitJobState(jobs, sleepId, "cancelled");
+        Assert(!jobs.Cancel(sleepId)["cancelled"]!.GetValue<bool>(), "Cancel job đã xong -> cancelled=false");
+        AssertThrows<CommandException>(() => jobs.Status("job_khong-co", 0), "job_id lạ -> job_not_found");
+
+        // Giới hạn job đồng thời
+        using var limited = new JobManager(maxConcurrentJobs: 2);
+        var j1 = limited.Start(new[] { "sh", "-c", "sleep 10" }, null, null, "s")["job_id"]!.GetValue<string>();
+        var j2 = limited.Start(new[] { "sh", "-c", "sleep 10" }, null, null, "s")["job_id"]!.GetValue<string>();
+        try
+        {
+            limited.Start(new[] { "sh", "-c", "echo thua" }, null, null, "s");
+            throw new InvalidOperationException("Job thứ 3 vượt giới hạn phải bị từ chối");
+        }
+        catch (CommandException ex)
+        {
+            AssertEq("job_limit", ex.Code, "Vượt giới hạn job đồng thời -> job_limit");
+        }
+        limited.CancelAll("test_done");
+        WaitJobState(limited, j1, "cancelled");
+        WaitJobState(limited, j2, "cancelled");
+
+        // Tự hủy khi hết thời gian tối đa của job
+        using var timed = new JobManager();
+        var tj = timed.Start(new[] { "sh", "-c", "sleep 10" }, null, timeoutMs: 1000, sessionId: "s");
+        var tDone = WaitJobState(timed, tj["job_id"]!.GetValue<string>(), "cancelled");
+        Assert(tDone["timed_out"]!.GetValue<bool>(), "Job hết giờ: timed_out=true");
+        AssertEq("timeout", tDone["cancel_reason"]!.GetValue<string>(), "Lý do hủy = timeout");
+
+        // Trần log: chỉ giữ phần đuôi, offset cũ báo dropped
+        using var capped = new JobManager(maxLogBytes: 4096);
+        var cj = capped.Start(
+            new[] { "sh", "-c", "i=0; while [ $i -lt 500 ]; do echo dong-log-so-$i-aaaaaaaaaaaaaaaaaaaa; i=$((i+1)); done" },
+            null, null, "s");
+        string cjId = cj["job_id"]!.GetValue<string>();
+        var cDone = WaitJobState(capped, cjId, "done");
+        Assert(cDone["log_total_bytes"]!.GetValue<long>() > 4096, "Tổng log vượt trần");
+        Assert(cDone["log_dropped_bytes"]!.GetValue<long>() > 0, "Phần đầu log đã bị cắt");
+        Assert(cDone["log_truncated"]!.GetValue<bool>(), "log_truncated=true khi bị cắt");
+        Assert(cDone["log"]!.GetValue<string>().Contains("dong-log-so-499"), "Giữ phần đuôi log mới nhất");
+        Assert(cDone["offset"]!.GetValue<long>() == cDone["log_dropped_bytes"]!.GetValue<long>(),
+            "Đọc từ 0 sau khi cắt -> offset thực tế = số byte đã cắt");
+    }
+
+    // =========================================================================
+    // v1.3.0 cụm B (8): doc.read PDF/DOCX
+    // =========================================================================
+    private static byte[] BuildDocx(string documentXml)
+    {
+        using var ms = new MemoryStream();
+        using (var zip = new ZipArchive(ms, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            var entry = zip.CreateEntry("word/document.xml");
+            using var writer = new StreamWriter(entry.Open(), new UTF8Encoding(false));
+            writer.Write(documentXml);
+        }
+        return ms.ToArray();
+    }
+
+    private static byte[] ZlibCompress(byte[] raw)
+    {
+        using var ms = new MemoryStream();
+        using (var zlib = new ZLibStream(ms, CompressionLevel.Optimal, leaveOpen: true))
+            zlib.Write(raw, 0, raw.Length);
+        return ms.ToArray();
+    }
+
+    private static byte[] BuildPdf(params (int Num, string Dict, byte[]? Stream)[] objects)
+    {
+        using var ms = new MemoryStream();
+        void Write(string s)
+        {
+            byte[] b = Encoding.Latin1.GetBytes(s);
+            ms.Write(b, 0, b.Length);
+        }
+        Write("%PDF-1.4\n");
+        foreach (var (num, dict, stream) in objects)
+        {
+            Write($"{num} 0 obj\n{dict}\n");
+            if (stream is not null)
+            {
+                Write("stream\n");
+                ms.Write(stream, 0, stream.Length);
+                Write("\nendstream\n");
+            }
+            Write("endobj\n");
+        }
+        Write("trailer\n<< /Root 1 0 R >>\n%%EOF\n");
+        return ms.ToArray();
+    }
+
+    private static void TestDocRead()
+    {
+        // Policy doc.read như file.read
+        var policy = new PolicyEngine(new FakePolicyFacts());
+        AssertEq(Decision.Allow, policy.Evaluate("doc.read",
+            new JsonObject { ["path"] = @"C:\Work\bao-cao.pdf" }).Decision, "doc.read thường được phép");
+        AssertEq(Decision.Deny, policy.Evaluate("doc.read",
+            new JsonObject { ["path"] = @"C:\Users\me\.ssh\khoa.pdf" }).Decision, "doc.read đường dẫn nhạy cảm bị cấm");
+        AssertEq("bad_params", policy.Evaluate("doc.read",
+            new JsonObject { ["path"] = @"C:\a.pdf", ["max_pages"] = 0 }).Code, "max_pages xấu");
+        Assert(Methods.All.Contains("doc.read") && Methods.ReadOnly.Contains("doc.read"), "doc.read chỉ đọc");
+
+        string dir = Path.Combine(Path.GetTempPath(), "muse-doc-test-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            // DOCX tự dựng: đoạn văn + bảng (cột ngăn |)
+            const string w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+            string xml = $"""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <w:document xmlns:w="{w}"><w:body>
+                <w:p><w:r><w:t>Báo cáo kho tháng 12</w:t></w:r></w:p>
+                <w:p><w:r><w:t>Tổng đơn: </w:t></w:r><w:r><w:t>1.234 đơn</w:t></w:r></w:p>
+                <w:tbl>
+                  <w:tr><w:tc><w:p><w:r><w:t>Mã</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Số lượng</w:t></w:r></w:p></w:tc></w:tr>
+                  <w:tr><w:tc><w:p><w:r><w:t>AME2001</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>42</w:t></w:r></w:p></w:tc></w:tr>
+                </w:tbl>
+                <w:p><w:r><w:t>Kết luận: ổn.</w:t></w:r></w:p>
+                </w:body></w:document>
+                """;
+            string docxPath = Path.Combine(dir, "bao-cao.docx");
+            File.WriteAllBytes(docxPath, BuildDocx(xml));
+            var docx = DocReader.Read(docxPath, DocReader.DefaultMaxPages, DocReader.DefaultMaxChars);
+            AssertEq("docx", docx.Format, "Định dạng docx");
+            Assert(docx.Text.Contains("Báo cáo kho tháng 12"), "DOCX đoạn văn: " + docx.Text);
+            Assert(docx.Text.Contains("Tổng đơn: 1.234 đơn"), "DOCX gộp run trong đoạn");
+            Assert(docx.Text.Contains("Mã | Số lượng") && docx.Text.Contains("AME2001 | 42"),
+                "DOCX bảng cột ngăn |: " + docx.Text);
+            Assert(!docx.Truncated, "DOCX ngắn không truncated");
+            var docxCapped = DocReader.Read(docxPath, 20, maxChars: 10);
+            Assert(docxCapped.Truncated && docxCapped.Text.Length == 10, "DOCX trần ký tự");
+
+            // PDF tự dựng 2 trang: trang 1 FlateDecode + Tj/TJ, trang 2 chuỗi hex
+            byte[] content1 = Encoding.Latin1.GetBytes(
+                "BT /F1 12 Tf 72 720 Td (Bao cao kho) Tj 0 -20 Td [(Tong don: ) -300 (1234)] TJ ET");
+            byte[] content2 = Encoding.Latin1.GetBytes("BT /F1 12 Tf 72 720 Td <5472616E6720686169> Tj ET");
+            byte[] pdf = BuildPdf(
+                (1, "<< /Type /Catalog /Pages 2 0 R >>", null),
+                (2, "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>", null),
+                (3, "<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>", null),
+                (4, "<< /Type /Page /Parent 2 0 R /Contents 6 0 R >>", null),
+                (5, "<< /Length 999 /Filter /FlateDecode >>", ZlibCompress(content1)),
+                (6, "<< /Length 999 >>", content2));
+            string pdfPath = Path.Combine(dir, "bao-cao.pdf");
+            File.WriteAllBytes(pdfPath, pdf);
+            var pdfRes = DocReader.Read(pdfPath, DocReader.DefaultMaxPages, DocReader.DefaultMaxChars);
+            AssertEq("pdf", pdfRes.Format, "Định dạng pdf");
+            AssertEq(2, pdfRes.TotalPages ?? -1, "PDF tổng 2 trang");
+            AssertEq(2, pdfRes.PagesRead ?? -1, "PDF đọc 2 trang");
+            Assert(pdfRes.Text.Contains("Bao cao kho"), "PDF Tj + FlateDecode: " + pdfRes.Text);
+            Assert(pdfRes.Text.Contains("Tong don: 1234"), "PDF TJ khoảng trắng: " + pdfRes.Text);
+            Assert(pdfRes.Text.Contains("Trang hai"), "PDF chuỗi hex trang 2: " + pdfRes.Text);
+
+            var pdfOnePage = DocReader.Read(pdfPath, maxPages: 1, DocReader.DefaultMaxChars);
+            AssertEq(1, pdfOnePage.PagesRead ?? -1, "max_pages=1 chỉ đọc 1 trang");
+            Assert(pdfOnePage.Truncated && !pdfOnePage.Text.Contains("Trang hai"), "max_pages cắt trang + truncated");
+            AssertEq(100, DocReader.NormalizeMaxPages(999), "max_pages trần 100");
+            AssertEq(20, DocReader.NormalizeMaxPages(null), "max_pages mặc định 20");
+            AssertEq(200_000, DocReader.NormalizeMaxChars(999_999), "max_chars trần 200k");
+
+            // PDF font subset + ToUnicode CMap: mã 0001->A, 0002->á (U+00E1), 0003->B
+            byte[] cmap = Encoding.Latin1.GetBytes(
+                "/CIDInit /ProcSet findresource begin 12 dict begin begincmap " +
+                "1 begincodespacerange <0000> <FFFF> endcodespacerange " +
+                "3 beginbfchar <0001> <0041> <0002> <00E1> <0003> <0042> endbfchar endcmap end end");
+            byte[] content3 = Encoding.Latin1.GetBytes("BT /F1 12 Tf 72 720 Td <000100020003> Tj ET");
+            byte[] pdfUnicode = BuildPdf(
+                (1, "<< /Type /Catalog /Pages 2 0 R >>", null),
+                (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>", null),
+                (3, "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>", null),
+                (4, "<< /Filter /FlateDecode >>", ZlibCompress(content3)),
+                (5, "<< /Filter /FlateDecode >>", ZlibCompress(cmap)));
+            string pdfUnicodePath = Path.Combine(dir, "unicode.pdf");
+            File.WriteAllBytes(pdfUnicodePath, pdfUnicode);
+            var unicodeRes = DocReader.Read(pdfUnicodePath, 20, DocReader.DefaultMaxChars);
+            Assert(unicodeRes.Text.Contains("AáB"), "PDF ToUnicode CMap: " + unicodeRes.Text);
+
+            // PDF quét ảnh (không lớp văn bản) -> pdf_no_text_layer
+            byte[] scanPdf = BuildPdf(
+                (1, "<< /Type /Catalog /Pages 2 0 R >>", null),
+                (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>", null),
+                (3, "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>", null),
+                (4, "<< /Filter /FlateDecode >>",
+                    ZlibCompress(Encoding.Latin1.GetBytes("q 612 0 0 792 0 0 cm /Im1 Do Q"))));
+            string scanPath = Path.Combine(dir, "scan.pdf");
+            File.WriteAllBytes(scanPath, scanPdf);
+            try
+            {
+                DocReader.Read(scanPath, 20, DocReader.DefaultMaxChars);
+                throw new InvalidOperationException("PDF scan phải báo pdf_no_text_layer");
+            }
+            catch (CommandException ex)
+            {
+                AssertEq("pdf_no_text_layer", ex.Code, "PDF scan -> pdf_no_text_layer");
+            }
+
+            // PDF mã hóa + đuôi không hỗ trợ
+            string encPath = Path.Combine(dir, "khoa.pdf");
+            File.WriteAllBytes(encPath, BuildPdf(
+                (1, "<< /Type /Catalog /Pages 2 0 R >>", null),
+                (2, "<< /Type /Pages /Kids [] /Count 0 >>", null),
+                (9, "<< /Filter /Standard /V 2 >>", null)));
+            // Thêm /Encrypt vào trailer thủ công
+            File.AppendAllText(encPath, "\n<< /Encrypt 9 0 R >>\n", Encoding.Latin1);
+            try
+            {
+                DocReader.Read(encPath, 20, DocReader.DefaultMaxChars);
+                throw new InvalidOperationException("PDF mã hóa phải báo pdf_encrypted");
+            }
+            catch (CommandException ex)
+            {
+                AssertEq("pdf_encrypted", ex.Code, "PDF /Encrypt -> pdf_encrypted");
+            }
+            string txtPath = Path.Combine(dir, "ghi-chu.txt");
+            File.WriteAllText(txtPath, "hello");
+            try
+            {
+                DocReader.Read(txtPath, 20, DocReader.DefaultMaxChars);
+                throw new InvalidOperationException("File .txt phải báo unsupported_doc_type");
+            }
+            catch (CommandException ex)
+            {
+                AssertEq("unsupported_doc_type", ex.Code, "Đuôi lạ -> unsupported_doc_type");
+            }
+        }
+        finally { Directory.Delete(dir, recursive: true); }
+    }
+
+
+    // =========================================================================
+    // v1.3.0 cụm C (9): macro export/import
+    // =========================================================================
+    private static void TestMacroTransfer()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "muse-macro-transfer-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var clock = new ManualClock(new DateTimeOffset(2026, 12, 26, 10, 0, 0, TimeSpan.Zero));
+            var store = new MacroStore(Path.Combine(dir, "macros.json"), clock);
+            static JsonArray Steps(string text) => new()
+            {
+                new JsonObject { ["action"] = "type", ["text"] = text },
+                new JsonObject { ["action"] = "hotkey", ["keys"] = new JsonArray("ctrl", "s") },
+            };
+            store.Save("bao-cao", "Mở báo cáo", Steps("cũ"));
+            store.Save("mo-zalo", "", Steps("zalo"));
+
+            // Export tất cả + chọn tên
+            var exportAll = MacroTransfer.BuildExport(store.List(), clock.UtcNow);
+            AssertEq(1, exportAll["version"]!.GetValue<int>(), "export version");
+            AssertEq(2, (exportAll["macros"] as JsonArray)!.Count, "export tất cả 2 macro");
+            var first = (exportAll["macros"] as JsonArray)![0] as JsonObject;
+            Assert(first!["name"] is not null && first["description"] is not null && first["steps"] is JsonArray,
+                "export gồm tên, mô tả, steps");
+
+            // Payload nhập: 1 trùng tên + 1 mới
+            var payload = new JsonObject
+            {
+                ["macros"] = new JsonArray
+                {
+                    new JsonObject { ["name"] = "bao-cao", ["description"] = "Bản mới", ["steps"] = Steps("mới") },
+                    new JsonObject { ["name"] = "macro-moi", ["description"] = "", ["steps"] = Steps("hi") },
+                },
+            };
+            var items = MacroTransfer.TryParseImport(payload, out var parseErr);
+            Assert(items is not null && items.Count == 2, "parse payload nhập: " + parseErr);
+
+            // Preview skip (mặc định): trùng -> skip, mới -> import; chưa ghi gì
+            var previewSkip = MacroTransfer.Preview(items!, store.List().Select(m => m.Name).ToList(), "skip");
+            Assert(previewSkip[0].Conflict && previewSkip[0].Action == "skip", "preview skip trùng tên");
+            Assert(previewSkip[1].Action == "import", "preview import macro mới");
+            Assert(store.Get("macro-moi") is null, "preview không ghi macro");
+
+            // Apply skip: chỉ thêm macro mới, macro cũ giữ nguyên
+            var appliedSkip = MacroTransfer.Apply(store, items!, "skip");
+            AssertEq(1, appliedSkip["imported"]!.GetValue<int>(), "skip imported=1");
+            AssertEq(1, appliedSkip["skipped"]!.GetValue<int>(), "skip skipped=1");
+            Assert(store.Get("bao-cao")!.Description == "Mở báo cáo", "skip giữ macro cũ");
+            Assert(store.Get("macro-moi") is not null, "skip thêm macro mới");
+
+            // Rename: trùng -> "bao-cao - 2" (hậu tố hợp lệ với ValidateName)
+            var appliedRename = MacroTransfer.Apply(store, items!, "rename");
+            AssertEq(2, appliedRename["renamed"]!.GetValue<int>(), "rename cả hai macro trùng");
+            Assert(store.Get("bao-cao - 2") is not null, "rename tạo bao-cao - 2");
+            Assert(store.Get("macro-moi - 2") is not null, "rename tạo macro-moi - 2");
+
+            // Overwrite qua PolicyEngine: trùng tên -> CONFIRM; preview -> ALLOW; skip -> ALLOW
+            var facts = new FakePolicyFacts();
+            facts.Macros["bao-cao"] = Steps("cũ");
+            var policy = new PolicyEngine(facts);
+            var overwriteParams = new JsonObject
+            {
+                ["mode"] = "overwrite",
+                ["macros"] = payload["macros"]!.DeepClone(),
+            };
+            var confirmDecision = policy.Evaluate("macro.import", overwriteParams);
+            Assert(confirmDecision.Decision == Decision.Confirm, "overwrite trùng tên phải CONFIRM");
+            Assert(confirmDecision.Reason.Contains("bao-cao"), "CONFIRM nêu tên macro bị ghi đè");
+            Assert(confirmDecision.Reason.Contains("[Máy: DESKTOP-TEST01]"), "CONFIRM kèm tên máy");
+            var previewParams = new JsonObject
+            {
+                ["mode"] = "overwrite", ["preview"] = true,
+                ["macros"] = payload["macros"]!.DeepClone(),
+            };
+            Assert(policy.Evaluate("macro.import", previewParams).Decision == Decision.Allow,
+                "preview overwrite không cần confirm");
+            var skipParams = new JsonObject { ["macros"] = payload["macros"]!.DeepClone() };
+            Assert(policy.Evaluate("macro.import", skipParams).Decision == Decision.Allow,
+                "import mặc định skip là ALLOW");
+            Assert(policy.Evaluate("macro.export", new JsonObject()).Decision == Decision.Allow,
+                "macro.export ALLOW");
+
+            // Apply overwrite thật
+            var appliedOverwrite = MacroTransfer.Apply(store, items!, "overwrite");
+            AssertEq(2, appliedOverwrite["overwritten"]!.GetValue<int>(), "overwrite=2");
+            Assert(store.Get("bao-cao")!.Description == "Bản mới", "overwrite thay nội dung");
+
+            // Validate như macro.save: tên xấu, steps rỗng, trùng tên trong payload, mode lạ
+            Assert(MacroTransfer.TryParseImport(new JsonObject
+            {
+                ["macros"] = new JsonArray(new JsonObject
+                    { ["name"] = "../x", ["steps"] = Steps("a") }),
+            }, out _) is null, "tên macro xấu bị từ chối");
+            Assert(MacroTransfer.TryParseImport(new JsonObject
+            {
+                ["macros"] = new JsonArray(new JsonObject
+                    { ["name"] = "ok", ["steps"] = new JsonArray() }),
+            }, out _) is null, "steps rỗng bị từ chối");
+            Assert(MacroTransfer.TryParseImport(new JsonObject
+            {
+                ["macros"] = new JsonArray(
+                    new JsonObject { ["name"] = "trung", ["steps"] = Steps("a") },
+                    new JsonObject { ["name"] = "TRUNG", ["steps"] = Steps("b") }),
+            }, out _) is null, "trùng tên trong payload bị từ chối");
+            Assert(MacroTransfer.NormalizeMode("ghi-de", out _) is null, "mode lạ bị từ chối");
+            AssertEq("skip", MacroTransfer.NormalizeMode(null, out _), "mode mặc định skip");
+
+            // Giới hạn tổng 100: đầy store thì nhập thêm macro mới -> lỗi, không ghi một phần
+            var fullStore = new MacroStore(Path.Combine(dir, "full.json"), clock);
+            for (int i = 0; i < MacroStore.MaxMacros; i++)
+                fullStore.Save("m" + i, "", Steps("x"));
+            try
+            {
+                MacroTransfer.Apply(fullStore, items!, "skip");
+                throw new InvalidOperationException("Nhập vượt giới hạn 100 phải lỗi");
+            }
+            catch (CommandException ex)
+            {
+                Assert(ex.Message.Contains("100"), "lỗi giới hạn nêu trần 100");
+            }
+            Assert(fullStore.Get("macro-moi") is null, "vượt giới hạn không ghi một phần");
+        }
+        finally { Directory.Delete(dir, recursive: true); }
+    }
+
+    // =========================================================================
+    // v1.3.0 cụm C (10): workspace scope + read-only theo phiên
+    // =========================================================================
+    private static void TestSessionRestrictions()
+    {
+        var facts = new FakePolicyFacts();
+        facts.Env["WORKDIR"] = @"C:\Work";
+        var policy = new PolicyEngine(facts);
+        var scope = SessionRestrictions.Create(new[] { @"C:\Work" }, readOnly: false);
+        var readOnly = SessionRestrictions.Create(null, readOnly: true);
+        var both = SessionRestrictions.Create(new[] { @"C:\Work" }, readOnly: true);
+
+        PolicyDecision Eval(string method, JsonObject prms, SessionRestrictions r) =>
+            policy.Evaluate(method, prms, r);
+
+        // Trong scope: đọc/ghi/search/doc/shell cwd trong scope -> qua (theo policy thường)
+        Assert(Eval("file.read", new JsonObject { ["path"] = @"C:\Work\a.txt" }, scope).Decision == Decision.Allow,
+            "file.read trong scope ALLOW");
+        Assert(Eval("file.read", new JsonObject { ["path"] = @"c:\work\sub\..\a.txt" }, scope).Decision == Decision.Allow,
+            "file.read chuẩn hóa .. vẫn trong scope");
+        Assert(Eval("file.search", new JsonObject { ["root"] = @"C:\Work" }, scope).Decision == Decision.Allow,
+            "file.search root trong scope ALLOW");
+        Assert(Eval("shell.exec", new JsonObject
+        {
+            ["cwd"] = @"C:\Work",
+            ["argv"] = new JsonArray("git", "status"),
+        }, scope).Decision == Decision.Allow, "shell cwd trong scope ALLOW");
+        Assert(Eval("shell.exec", new JsonObject
+        {
+            ["cwd"] = @"C:\Work",
+            ["argv"] = new JsonArray("python", @"scripts\run.py"),
+        }, scope).Decision == Decision.Allow, "shell argv tương đối trong cwd scope ALLOW");
+
+        // Ngoài scope: DENY mọi đường file/doc/search/shell/job/move
+        foreach (var (method, prms) in new (string, JsonObject)[]
+        {
+            ("file.read", new JsonObject { ["path"] = @"C:\Secret\a.txt" }),
+            ("file.write", new JsonObject { ["path"] = @"D:\a.txt", ["content"] = "x" }),
+            ("file.list", new JsonObject { ["path"] = @"C:\WorkEvil" }),
+            ("doc.read", new JsonObject { ["path"] = @"C:\Users\me\bao-cao.pdf" }),
+            ("file.search", new JsonObject { ["root"] = @"C:\" }),
+            ("file.move", new JsonObject { ["from"] = @"C:\Work\a.txt", ["to"] = @"C:\Else\b.txt" }),
+            ("shell.exec", new JsonObject { ["cwd"] = @"C:\Else", ["argv"] = new JsonArray("git", "status") }),
+            ("shell.exec", new JsonObject { ["argv"] = new JsonArray("git", "status") }),
+            ("shell.exec", new JsonObject
+                { ["cwd"] = @"C:\Work", ["argv"] = new JsonArray("type", @"C:\Secret\a.txt") }),
+            ("job.start", new JsonObject
+                { ["cwd"] = @"C:\Work", ["argv"] = new JsonArray("git", "-C", @"C:\Else", "pull") }),
+            ("app.launch", new JsonObject { ["app"] = @"C:\Else\tool.exe" }),
+        })
+        {
+            var d = Eval(method, prms, scope);
+            Assert(d.Decision == Decision.Deny && d.Reason.Contains("NGOÀI") || d.Reason.Contains("cwd"),
+                $"{method} ngoài scope phải DENY: {d.Reason}");
+        }
+        // Tiền tố giống scope nhưng khác thư mục (WorkEvil) đã DENY ở trên; %WORKDIR% mở rộng đúng
+        Assert(Eval("file.read", new JsonObject { ["path"] = @"%WORKDIR%\a.txt" }, scope).Decision == Decision.Allow,
+            "biến môi trường mở rộng vào scope ALLOW");
+
+        // Read-only: quan sát/đọc ALLOW (clipboard.read vẫn CONFIRM), còn lại DENY
+        foreach (var method in new[]
+                 { "window.list", "ui.tree", "ui.find", "screen.capture", "file.list", "file.read",
+                   "file.search", "doc.read", "macro.list", "macro.export", "job.status" })
+        {
+            var prms = method switch
+            {
+                "ui.find" => new JsonObject { ["query"] = "Lưu" },
+                "file.list" or "file.read" => new JsonObject { ["path"] = @"C:\Work\a.txt" },
+                "file.search" => new JsonObject { ["root"] = @"C:\Work" },
+                "doc.read" => new JsonObject { ["path"] = @"C:\Work\a.pdf" },
+                "job.status" => new JsonObject { ["job_id"] = "job_1" },
+                _ => new JsonObject(),
+            };
+            Assert(Eval(method, prms, readOnly).Decision == Decision.Allow,
+                $"read-only {method} phải ALLOW");
+        }
+        Assert(Eval("clipboard.read", new JsonObject(), readOnly).Decision == Decision.Confirm,
+            "read-only clipboard.read vẫn CONFIRM như cũ");
+        foreach (var (method, prms) in new (string, JsonObject)[]
+        {
+            ("file.write", new JsonObject { ["path"] = @"C:\Work\a.txt", ["content"] = "x" }),
+            ("file.patch", new JsonObject { ["path"] = @"C:\Work\a.txt", ["old_text"] = "a", ["new_text"] = "b" }),
+            ("file.delete", new JsonObject { ["path"] = @"C:\Work\a.txt" }),
+            ("file.move", new JsonObject { ["from"] = @"C:\Work\a.txt", ["to"] = @"C:\Work\b.txt" }),
+            ("file.mkdir", new JsonObject { ["path"] = @"C:\Work\new" }),
+            ("macro.save", new JsonObject
+                { ["name"] = "m1", ["steps"] = new JsonArray(new JsonObject { ["action"] = "wait", ["ms"] = 1 }) }),
+            ("macro.import", new JsonObject
+            {
+                ["macros"] = new JsonArray(new JsonObject
+                {
+                    ["name"] = "m1",
+                    ["steps"] = new JsonArray(new JsonObject { ["action"] = "wait", ["ms"] = 1 }),
+                }),
+            }),
+            ("macro.run", new JsonObject { ["name"] = "m1" }),
+            ("macro.delete", new JsonObject { ["name"] = "m1" }),
+            ("shell.exec", new JsonObject { ["cwd"] = @"C:\Work", ["argv"] = new JsonArray("git", "status") }),
+            ("job.start", new JsonObject { ["cwd"] = @"C:\Work", ["argv"] = new JsonArray("git", "pull") }),
+            ("job.cancel", new JsonObject { ["job_id"] = "job_1" }),
+            ("input.click", new JsonObject { ["x"] = 10, ["y"] = 10 }),
+            ("input.type", new JsonObject { ["text"] = "hi" }),
+            ("input.paste", new JsonObject { ["text"] = "hi" }),
+            ("input.hotkey", new JsonObject { ["keys"] = new JsonArray("ctrl", "s") }),
+            ("input.sequence", new JsonObject
+                { ["steps"] = new JsonArray(new JsonObject { ["action"] = "wait", ["ms"] = 1 }) }),
+            ("window.focus", new JsonObject { ["hwnd"] = 123 }),
+            ("ui.act", new JsonObject { ["element_id"] = "e1", ["op"] = "click" }),
+            ("app.launch", new JsonObject { ["app"] = "notepad.exe" }),
+            ("clipboard.write", new JsonObject { ["text"] = "x" }),
+            ("system.shutdown", new JsonObject { ["action"] = "shutdown" }),
+        })
+        {
+            var d = Eval(method, prms, readOnly);
+            Assert(d.Decision == Decision.Deny && d.Reason.Contains("CHỈ ĐỌC"),
+                $"read-only {method} phải DENY chỉ đọc: {d.Decision} {d.Reason}");
+        }
+        // Scope + read-only kết hợp: đọc trong scope ALLOW, đọc ngoài scope DENY
+        Assert(Eval("file.read", new JsonObject { ["path"] = @"C:\Work\a.txt" }, both).Decision == Decision.Allow,
+            "scope+read-only đọc trong scope ALLOW");
+        Assert(Eval("file.read", new JsonObject { ["path"] = @"C:\Else\a.txt" }, both).Decision == Decision.Deny,
+            "scope+read-only đọc ngoài scope DENY");
+
+        // Không giới hạn / mã cũ: toàn quyền như cũ
+        Assert(Eval("file.read", new JsonObject { ["path"] = @"C:\Else\a.txt" },
+            SessionRestrictions.Unrestricted).Decision == Decision.Allow, "không giới hạn ALLOW như cũ");
+        Assert(policy.Evaluate("file.read", new JsonObject { ["path"] = @"C:\Else\a.txt" }).Decision == Decision.Allow,
+            "Evaluate không restrictions ALLOW như cũ");
+
+        // Mã phiên mang scope/read_only; mã cũ decode ra không giới hạn
+        var (seed, pub) = Ed25519.GenerateKeyPair();
+        _ = seed;
+        var info = new SessionCodeInfo(1, "100.64.0.2", 47631,
+            Convert.ToBase64String(pub), Convert.ToBase64String(new byte[32]),
+            "TEST-PC", 1893456000, new[] { @"C:\Work" }, ReadOnly: true);
+        var decoded = SessionCode.Decode(SessionCode.Encode(info));
+        Assert(decoded.ReadOnly && decoded.Scope is { Count: 1 } && decoded.Scope[0] == @"C:\Work",
+            "mã phiên giữ scope/read_only");
+        var oldDecoded = SessionCode.Decode(CrossSessionCode);
+        Assert(!oldDecoded.ReadOnly && oldDecoded.Restrictions.IsUnrestricted,
+            "mã phiên cũ không giới hạn");
+        Assert(SessionCode.BuildShareText("muse-pc://x", both).Contains("chỉ đọc"),
+            "share text nêu giới hạn phiên");
+
+        // SessionManager: đặt restrictions hủy mã chờ cũ, mã mới mang giới hạn; phiên mở kế thừa
+        var clock = new ManualClock(new DateTimeOffset(2026, 12, 26, 10, 0, 0, TimeSpan.Zero));
+        var sessions = new SessionManager(clock);
+        var firstPending = sessions.GetPendingCode()!;
+        Assert(firstPending.Restrictions.IsUnrestricted, "mặc định không giới hạn");
+        sessions.SetNextRestrictions(both);
+        var secondPending = sessions.GetPendingCode()!;
+        Assert(!ReferenceEquals(firstPending, secondPending), "đổi restrictions sinh mã mới");
+        Assert(secondPending.Restrictions.ReadOnly &&
+               secondPending.Restrictions.ScopeFolders[0] == @"C:\Work", "mã mới mang giới hạn");
+        Assert(sessions.CurrentRestrictions.ReadOnly, "CurrentRestrictions của mã chờ");
+    }
+
+    // =========================================================================
+    // v1.3.0 cụm C (11): đa màn hình + crop
+    // =========================================================================
+    private static void TestCaptureGeometry()
+    {
+        var monitors = new List<MonitorInfo>
+        {
+            new(0, 0, 0, 1920, 1080, true, 100),
+            new(1, 1920, 0, 2560, 1440, false, 125),
+            new(2, -1280, 0, 1280, 1024, false, null),
+        };
+        // Mặc định màn hình chính
+        var def = CaptureGeometry.Resolve(monitors, null, null, out var err);
+        Assert(def is not null && def.Monitor.Index == 0 && def.X == 0 && def.Width == 1920,
+            "mặc định màn hình chính: " + err);
+        // Chọn màn hình phụ
+        var second = CaptureGeometry.Resolve(monitors, 1, null, out err);
+        Assert(second is not null && second.X == 1920 && second.Width == 2560 && second.Monitor.ScalingPercent == 125,
+            "monitor_index=1: " + err);
+        // Crop tương đối với màn hình được chọn -> tọa độ tuyệt đối
+        var cropped = CaptureGeometry.Resolve(monitors, 1, (100, 50, 800, 600), out err);
+        Assert(cropped is not null && cropped.X == 2020 && cropped.Y == 50 &&
+               cropped.Width == 800 && cropped.Height == 600 && cropped.IsCrop,
+            "crop trên màn hình phụ: " + err);
+        // Crop không chọn màn hình -> màn hình chính; màn hình âm tọa độ vẫn đúng
+        var cropPrimary = CaptureGeometry.Resolve(monitors, null, (0, 0, 640, 480), out err);
+        Assert(cropPrimary is not null && cropPrimary.X == 0 && cropPrimary.Monitor.Primary,
+            "crop mặc định màn hình chính");
+        var negative = CaptureGeometry.Resolve(monitors, 2, (0, 0, 100, 100), out err);
+        Assert(negative is not null && negative.X == -1280, "màn hình tọa độ âm");
+        // Ngoài biên / index sai -> lỗi rõ
+        Assert(CaptureGeometry.Resolve(monitors, 9, null, out err) is null && err.Contains("monitor_index"),
+            "monitor_index ngoài danh sách lỗi rõ");
+        Assert(CaptureGeometry.Resolve(monitors, 0, (1800, 0, 200, 100), out err) is null && err.Contains("vượt biên"),
+            "crop vượt biên ngang lỗi rõ");
+        Assert(CaptureGeometry.Resolve(monitors, 0, (0, 1000, 100, 200), out err) is null && err.Contains("vượt biên"),
+            "crop vượt biên dọc lỗi rõ");
+        Assert(CaptureGeometry.Resolve(monitors, 0, (1920, 0, 1, 1), out _) is null,
+            "crop bắt đầu đúng mép phải vẫn ngoài biên");
+
+        // Parse crop_rect từ params + policy validate
+        var crop = CaptureGeometry.TryParseCropRect(
+            new JsonObject { ["crop_rect"] = new JsonObject { ["x"] = 1, ["y"] = 2, ["w"] = 3, ["h"] = 4 } },
+            out err);
+        Assert(crop == (1, 2, 3, 4), "parse crop_rect");
+        Assert(CaptureGeometry.TryParseCropRect(new JsonObject(), out err) is null && err.Length == 0,
+            "không crop_rect -> null không lỗi");
+        Assert(CaptureGeometry.TryParseCropRect(
+            new JsonObject { ["crop_rect"] = new JsonObject { ["x"] = -1, ["y"] = 0, ["w"] = 3, ["h"] = 4 } },
+            out err) is null && err.Length > 0, "crop x âm lỗi");
+
+        var policy = new PolicyEngine(new FakePolicyFacts());
+        Assert(policy.Evaluate("screen.capture", new JsonObject
+        {
+            ["monitor_index"] = 1,
+            ["crop_rect"] = new JsonObject { ["x"] = 0, ["y"] = 0, ["w"] = 800, ["h"] = 600 },
+        }).Decision == Decision.Allow, "capture monitor/crop hợp lệ ALLOW");
+        Assert(policy.Evaluate("screen.capture", new JsonObject { ["monitor_index"] = -1 }).Decision == Decision.Deny,
+            "monitor_index âm DENY bad_params");
+        Assert(policy.Evaluate("screen.capture", new JsonObject
+        {
+            ["hwnd"] = 123, ["monitor_index"] = 1,
+        }).Decision == Decision.Deny, "hwnd + monitor_index DENY");
+        Assert(policy.Evaluate("screen.capture", new JsonObject()).Decision == Decision.Allow,
+            "capture mặc định như cũ ALLOW");
+    }
+
+    // =========================================================================
+    // v1.3.0 cụm C (12): cập nhật trực tiếp trong app (logic core)
+    // =========================================================================
+    private static void TestUpdateInstall()
+    {
+        // Parse release kèm asset installer + checksums; asset lạ/URL ngoài repo bị bỏ
+        var info = UpdateCheck.TryParseRelease("""
+            {"tag_name":"v1.3.0","html_url":"https://github.com/htvinh10102003/muse-pc-link/releases/tag/v1.3.0",
+             "draft":false,"prerelease":false,"assets":[
+               {"name":"MusePCLink-win-x64.zip","browser_download_url":"https://github.com/htvinh10102003/muse-pc-link/releases/download/v1.3.0/MusePCLink-win-x64.zip"},
+               {"name":"MusePCLink-Setup-1.3.0.exe","browser_download_url":"https://github.com/htvinh10102003/muse-pc-link/releases/download/v1.3.0/MusePCLink-Setup-1.3.0.exe"},
+               {"name":"checksums.txt","browser_download_url":"https://github.com/htvinh10102003/muse-pc-link/releases/download/v1.3.0/checksums.txt"},
+               {"name":"MusePCLink-Setup-9.9.9.exe","browser_download_url":"https://example.com/malware.exe"}
+             ]}
+            """);
+        Assert(info is not null && info.HasInstallerAssets, "release có asset installer+checksums");
+        AssertEq("MusePCLink-Setup-1.3.0.exe", info!.InstallerName, "chọn đúng installer chính thức");
+        Assert(info.ChecksumsUrl!.EndsWith("/checksums.txt"), "checksums url");
+
+        // State lưu/đọc asset; URL lạ trong state bị loại
+        var state = new UpdateCheck.State(DateTimeOffset.UtcNow, "v1.3.0", info.HtmlUrl,
+            info.InstallerName, info.InstallerUrl, info.ChecksumsUrl);
+        var roundtrip = UpdateCheck.State.FromJson(state.ToJson());
+        Assert(roundtrip.PendingUpdate("1.2.1")?.HasInstallerAssets == true, "state giữ asset cập nhật");
+        var tampered = UpdateCheck.State.FromJson(
+            """{"latest_tag":"v1.3.0","installer_name":"MusePCLink-Setup-1.3.0.exe","installer_url":"https://example.com/x.exe","checksums_url":"https://example.com/checksums.txt"}""");
+        Assert(tampered.InstallerUrl is null && tampered.ChecksumsUrl is null, "state URL ngoài repo bị loại");
+
+        string dir = Path.Combine(Path.GetTempPath(), "muse-update-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            // checksums.txt: khớp -> null; sai/thiếu dòng -> lỗi rõ (không chạy file)
+            string installerPath = Path.Combine(dir, "MusePCLink-Setup-1.3.0.exe");
+            File.WriteAllBytes(installerPath, Encoding.UTF8.GetBytes("fake-installer-bytes"));
+            string hash = UpdateInstall.Sha256HexOfFile(installerPath);
+            string checksums = UpdateInstall.ChecksumLine(hash, "MusePCLink-Setup-1.3.0.exe") + "\n" +
+                               UpdateInstall.ChecksumLine(new string('0', 64), "MusePCLink-win-x64.zip") + "\n";
+            Assert(UpdateInstall.VerifyInstallerChecksum(
+                installerPath, "MusePCLink-Setup-1.3.0.exe", checksums) is null, "checksum khớp");
+            File.AppendAllText(installerPath, "tamper");
+            string? mismatch = UpdateInstall.VerifyInstallerChecksum(
+                installerPath, "MusePCLink-Setup-1.3.0.exe", checksums);
+            Assert(mismatch is not null && mismatch.Contains("không khớp"), "checksum sai báo rõ");
+            string? missing = UpdateInstall.VerifyInstallerChecksum(
+                installerPath, "MusePCLink-Setup-1.3.0.exe", "# không có dòng nào\n");
+            Assert(missing is not null && missing.Contains("không có dòng SHA-256"), "thiếu dòng checksum báo rõ");
+            var parsed = UpdateInstall.ParseChecksums(checksums + "dòng hỏng\n" +
+                new string('a', 64) + " *dist/MusePCLink-Setup-2.0.0.exe\n");
+            AssertEq(3, parsed.Count, "parse checksums bỏ dòng hỏng, lấy tên file trần");
+
+            // Sao lưu cấu hình vào backups/update-<timestamp>/, chỉ file có thật
+            File.WriteAllText(Path.Combine(dir, "config.json"), "{}");
+            File.WriteAllText(Path.Combine(dir, "macros.json"), "{\"macros\":[]}");
+            var now = new DateTimeOffset(2026, 12, 26, 14, 30, 5, TimeSpan.FromHours(7));
+            var backup = UpdateInstall.BackupConfigFiles(dir, now);
+            Assert(backup.BackupDirectory.EndsWith(Path.Combine("backups", "update-20261226-143005")),
+                "thư mục backup có timestamp: " + backup.BackupDirectory);
+            AssertEq(2, backup.CopiedFiles.Count, "sao lưu 2 file có thật (thiếu trusted-folders bỏ qua)");
+            Assert(File.Exists(Path.Combine(backup.BackupDirectory, "config.json")), "backup có config.json");
+            Assert(File.Exists(Path.Combine(backup.BackupDirectory, "macros.json")), "backup có macros.json");
+            var backup2 = UpdateInstall.BackupConfigFiles(dir, now);
+            Assert(backup2.BackupDirectory.EndsWith("update-20261226-143005-2"),
+                "backup trùng giây thêm hậu tố");
+        }
+        finally { Directory.Delete(dir, recursive: true); }
+    }
+
     private sealed class ProcessorHarness : IDisposable
     {
         private readonly string _dir = Path.Combine(Path.GetTempPath(), "muse-proc-test-" + Guid.NewGuid().ToString("N"));
@@ -2821,14 +3936,15 @@ internal static class Program
         public CommandProcessor Processor { get; }
         public int ExecCalls;
 
-        public ProcessorHarness()
+        public ProcessorHarness(IConfirmPrompter? confirmPrompter = null)
         {
             var (seed, pub) = Ed25519.GenerateKeyPair();
             Identity = new AgentIdentity(seed, pub);
             Sessions = new SessionManager(Clock);
             Audit = new AuditLogger(_dir, Clock, t => t.UtcDateTime);
             var policy = new PolicyEngine(Facts);
-            Processor = new CommandProcessor(Sessions, Identity, policy, new FakeExecutor(this), Audit, Clock);
+            Processor = new CommandProcessor(Sessions, Identity, policy, new FakeExecutor(this), Audit, Clock,
+                confirmPrompter: confirmPrompter);
         }
 
         private sealed class FakeExecutor(ProcessorHarness owner) : ICommandExecutor

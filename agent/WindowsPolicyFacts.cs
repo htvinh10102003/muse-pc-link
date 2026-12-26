@@ -31,6 +31,8 @@ internal sealed class WindowsPolicyFacts : IPolicyFacts
 
     public string AgentDirectory { get; }
 
+    public string MachineName => Environment.MachineName;
+
     public string? GetEnv(string name)
     {
         if (string.IsNullOrWhiteSpace(name)) return null;

@@ -1,6 +1,7 @@
 # Bí mật & phiên — TUYỆT ĐỐI không commit
 bridge/keys/
 bridge/session.json
+bridge/sessions/
 **/agent-keys.json
 **/config.json
 logs/

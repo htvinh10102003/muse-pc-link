@@ -22,6 +22,12 @@ internal sealed class MainForm : Form
     private readonly Action _onEmergencyStop;
     private readonly Action _onOpenOnboarding;
     private readonly Action _onOpenHistory;
+    private readonly Action<bool> _onKeepAwakeChanged;
+    private readonly Action<string?, bool> _onRestrictionsChanged;
+    private readonly Func<IWin32Window, IProgress<UpdateProgress>, Task> _onUpdateNow;
+    private bool _syncingKeepAwake;
+    private bool _syncingRestrictions;
+    private bool _updateBusy;
 
     private readonly Panel _root;
     private readonly BrandLogoControl _logoControl;
@@ -35,7 +41,9 @@ internal sealed class MainForm : Form
     private readonly SurfaceCardPanel _updateBanner;
     private readonly Label _updateLabel;
     private readonly ModernButton _updateButton;
+    private readonly ProgressBar _updateProgress;
     private string? _updateUrl;
+    private string? _updateStatusOverride;
 
     private readonly Label _codeHeaderLabel;
     private readonly Label _expiryLabel;
@@ -48,10 +56,18 @@ internal sealed class MainForm : Form
     private readonly SurfaceCardPanel _previewCard;
     private readonly Label _previewContentLabel;
 
+    private readonly Label _scopeHeaderLabel;
+    private readonly TextBox _scopeTextBox;
+    private readonly ModernButton _scopeChooseButton;
+    private readonly ModernButton _scopeClearButton;
+    private readonly ToggleOptionRow _readOnlyToggle;
+    private readonly Label _restrictionStatusLabel;
+
     private readonly ModernButton _newCodeButton;
     private readonly ModernButton _stopButton;
     private readonly LinkLabel _historyLink;
     private readonly LinkLabel _guideLink;
+    private readonly ToggleOptionRow _keepAwakeToggle;
 
     private readonly FooterDividerControl _footerDivider;
     private readonly Label _brandLabel;
@@ -71,7 +87,10 @@ internal sealed class MainForm : Form
         Action onNewCode,
         Action onEmergencyStop,
         Action onOpenOnboarding,
-        Action onOpenHistory)
+        Action onOpenHistory,
+        Action<bool> onKeepAwakeChanged,
+        Action<string?, bool> onRestrictionsChanged,
+        Func<IWin32Window, IProgress<UpdateProgress>, Task> onUpdateNow)
     {
         _donateQr = donateQr;
         _getSnapshot = getSnapshot;
@@ -79,6 +98,9 @@ internal sealed class MainForm : Form
         _onEmergencyStop = onEmergencyStop;
         _onOpenOnboarding = onOpenOnboarding;
         _onOpenHistory = onOpenHistory;
+        _onKeepAwakeChanged = onKeepAwakeChanged;
+        _onRestrictionsChanged = onRestrictionsChanged;
+        _onUpdateNow = onUpdateNow;
 
         AutoScaleMode = AutoScaleMode.Dpi;
         Text = AppPaths.AppDisplayName;
@@ -169,11 +191,19 @@ internal sealed class MainForm : Form
         _updateBanner.Controls.Add(_updateLabel);
         _updateButton = new ModernButton
         {
-            Text = "Mở trang tải",
-            ButtonStyle = ModernButtonStyle.Secondary,
+            Text = "Cập nhật ngay",
+            ButtonStyle = ModernButtonStyle.Primary,
         };
         _updateButton.Click += OnUpdateButtonClick;
         _updateBanner.Controls.Add(_updateButton);
+        _updateProgress = new ProgressBar
+        {
+            Minimum = 0,
+            Maximum = 100,
+            Value = 0,
+            Visible = false,
+        };
+        _updateBanner.Controls.Add(_updateProgress);
         _root.Controls.Add(_updateBanner);
 
         // ---- Nhãn Mã phiên + thời hạn ----
@@ -243,6 +273,72 @@ internal sealed class MainForm : Form
         _previewCard.Controls.Add(_previewContentLabel);
         _root.Controls.Add(_previewCard);
 
+        // ---- Giới hạn phiên (tùy chọn): thư mục được phép + chỉ đọc ----
+        _scopeHeaderLabel = new Label
+        {
+            Text = "Giới hạn phiên (tùy chọn — để trống là toàn quyền như cũ)",
+            Font = UiTheme.FontSection(9.5f),
+            ForeColor = UiTheme.TextPrimary,
+            AutoSize = true,
+        };
+        _root.Controls.Add(_scopeHeaderLabel);
+
+        _scopeTextBox = new TextBox
+        {
+            Font = UiTheme.FontCaption(9f),
+            PlaceholderText = "Thư mục được phép, vd C:\\Work (để trống = không giới hạn)",
+        };
+        _scopeTextBox.Leave += (_, _) => ApplyScopeFromTextBox();
+        _scopeTextBox.KeyDown += (_, e) =>
+        {
+            if (e.KeyCode == Keys.Enter)
+            {
+                e.SuppressKeyPress = true;
+                ApplyScopeFromTextBox();
+            }
+        };
+        _root.Controls.Add(_scopeTextBox);
+
+        _scopeChooseButton = new ModernButton
+        {
+            Text = "Chọn thư mục…",
+            ButtonStyle = ModernButtonStyle.Secondary,
+        };
+        _scopeChooseButton.Click += OnChooseScopeFolder;
+        _root.Controls.Add(_scopeChooseButton);
+
+        _scopeClearButton = new ModernButton
+        {
+            Text = "Xóa giới hạn",
+            ButtonStyle = ModernButtonStyle.Secondary,
+        };
+        _scopeClearButton.Click += (_, _) =>
+        {
+            _scopeTextBox.Text = "";
+            _onRestrictionsChanged(null, _readOnlyToggle!.Checked);
+        };
+        _root.Controls.Add(_scopeClearButton);
+
+        _readOnlyToggle = new ToggleOptionRow(
+            title: "Phiên chỉ đọc",
+            subtitle: "AI chỉ quan sát/đọc; chặn ghi, xóa, shell, job và thao tác giao diện",
+            initialChecked: false);
+        _readOnlyToggle.CheckedChanged += (_, _) =>
+        {
+            if (!_syncingRestrictions)
+                _onRestrictionsChanged(ScopeTextOrNull(), _readOnlyToggle.Checked);
+        };
+        _root.Controls.Add(_readOnlyToggle);
+
+        _restrictionStatusLabel = new Label
+        {
+            AutoSize = false,
+            Font = UiTheme.FontCaption(8.75f),
+            ForeColor = UiTheme.TextSecondary,
+            Text = "",
+        };
+        _root.Controls.Add(_restrictionStatusLabel);
+
         // ---- Hàng nút phụ ----
         _newCodeButton = new ModernButton
         {
@@ -295,6 +391,18 @@ internal sealed class MainForm : Form
         };
         _guideLink.LinkClicked += (_, _) => _onOpenOnboarding();
         _root.Controls.Add(_guideLink);
+
+        // ---- Công tắc giữ máy thức khi Muse đang điều khiển (keep-awake) ----
+        _keepAwakeToggle = new ToggleOptionRow(
+            title: "Giữ máy thức khi Muse đang điều khiển",
+            subtitle: "Không để máy ngủ trong lúc phiên hoạt động (màn hình vẫn tắt được); hết phiên tự trả lại",
+            initialChecked: true);
+        _keepAwakeToggle.CheckedChanged += (_, _) =>
+        {
+            if (!_syncingKeepAwake)
+                _onKeepAwakeChanged(_keepAwakeToggle.Checked);
+        };
+        _root.Controls.Add(_keepAwakeToggle);
 
         // ---- Chân cửa sổ: by Vinh Studio + Mời Vinh Studio một ly cà phê ----
         bool hasDonate = _donateQr is not null;
@@ -376,23 +484,81 @@ internal sealed class MainForm : Form
         base.OnFormClosing(e);
     }
 
-    private void OnUpdateButtonClick(object? sender, EventArgs e)
+    private string? ScopeTextOrNull()
     {
-        // Chỉ mở trang tải chính thức trên trình duyệt; app không tự tải hay chạy file cài đặt.
-        string url = _updateUrl ?? UpdateCheck.ReleasesPageUrl;
-        if (!url.StartsWith("https://github.com/htvinh10102003/muse-pc-link/releases", StringComparison.OrdinalIgnoreCase))
-            url = UpdateCheck.ReleasesPageUrl;
+        string text = _scopeTextBox.Text.Trim().Trim('"');
+        return text.Length == 0 ? null : text;
+    }
+
+    private void ApplyScopeFromTextBox()
+    {
+        if (_syncingRestrictions) return;
+        string? scope = ScopeTextOrNull();
+        if (scope is not null && !Directory.Exists(scope))
+        {
+            MessageBox.Show(this,
+                "Thư mục giới hạn không tồn tại:\n" + scope +
+                "\n\nHãy chọn thư mục có sẵn, hoặc để trống để không giới hạn.",
+                AppPaths.AppDisplayName, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            RefreshView();
+            return;
+        }
+        _onRestrictionsChanged(scope, _readOnlyToggle.Checked);
+    }
+
+    private void OnChooseScopeFolder(object? sender, EventArgs e)
+    {
+        using var dlg = new FolderBrowserDialog
+        {
+            Description = "Chọn thư mục được phép cho phiên Muse PC Link (AI chỉ làm việc trong thư mục này)",
+            UseDescriptionForTitle = true,
+            ShowNewFolderButton = false,
+        };
+        string? current = ScopeTextOrNull();
+        if (current is not null && Directory.Exists(current))
+            dlg.SelectedPath = current;
+        if (dlg.ShowDialog(this) == DialogResult.OK)
+        {
+            _scopeTextBox.Text = dlg.SelectedPath;
+            _onRestrictionsChanged(dlg.SelectedPath, _readOnlyToggle.Checked);
+        }
+    }
+
+    private async void OnUpdateButtonClick(object? sender, EventArgs e)
+    {
+        // Cập nhật trực tiếp trong app: chỉ chạy khi người dùng bấm nút này.
+        // Tải installer + checksums.txt, kiểm SHA-256, sao lưu cấu hình, cài im lặng, app tự đóng/mở lại.
+        if (_updateBusy) return;
+        _updateBusy = true;
+        _updateButton.Enabled = false;
+        _updateProgress.Visible = true;
+        _updateProgress.Value = 0;
+        _updateStatusOverride = "Đang chuẩn bị cập nhật…";
+        RefreshView();
         try
         {
-            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            var progress = new Progress<UpdateProgress>(p =>
             {
-                FileName = url,
-                UseShellExecute = true,
+                _updateStatusOverride = p.StageVi;
+                _updateProgress.Value = Math.Clamp(p.Percent, 0, 100);
+                RefreshView();
             });
+            await _onUpdateNow(this, progress);
+            // Thành công: AgentApplicationContext đã chạy installer và đóng app; không tới đây thường.
+            _updateStatusOverride = "Đang cài bản mới, ứng dụng sẽ tự đóng và mở lại…";
         }
-        catch
+        catch (Exception ex)
         {
-            // Trình duyệt không mở được: bỏ qua, người dùng vẫn tự vào trang releases được.
+            _updateStatusOverride = null;
+            _updateProgress.Visible = false;
+            MessageBox.Show(this, ex.Message, AppPaths.AppDisplayName,
+                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+        finally
+        {
+            _updateBusy = false;
+            _updateButton.Enabled = true;
+            RefreshView();
         }
     }
 
@@ -425,7 +591,7 @@ internal sealed class MainForm : Form
 
         try
         {
-            Clipboard.SetText(SessionCode.BuildShareText(snap.SessionCode));
+            Clipboard.SetText(SessionCode.BuildShareText(snap.SessionCode, snap.Restrictions));
             _copyFeedbackActive = true;
             _copyFeedbackTimer.Stop();
             _copyFeedbackTimer.Start();
@@ -447,18 +613,44 @@ internal sealed class MainForm : Form
         if (hasNotice)
             _noticeLabel.Text = snap.NoticeMessage!;
 
-        bool hasUpdate = !string.IsNullOrWhiteSpace(snap.UpdateTag);
+        bool hasUpdate = !string.IsNullOrWhiteSpace(snap.UpdateTag) || _updateBusy;
         _updateBanner.Visible = hasUpdate;
         if (hasUpdate)
         {
             _updateUrl = snap.UpdateUrl;
-            _updateLabel.Text =
+            _updateLabel.Text = _updateStatusOverride ??
                 $"Đã có Muse PC Link {snap.UpdateTag} (bản hiện tại {AppPaths.AgentVersion}). " +
-                "Bấm nút bên phải để mở trang tải chính thức.";
+                "Bấm Cập nhật ngay để tải, kiểm tra SHA-256 và cài trong app.";
+            _updateProgress.Visible = _updateBusy;
+            _updateButton.Enabled = !_updateBusy;
         }
+
+        _syncingRestrictions = true;
+        try
+        {
+            string scopeText = snap.ScopeFolders is { Count: > 0 } ? snap.ScopeFolders[0] : "";
+            if (!_scopeTextBox.Focused && _scopeTextBox.Text != scopeText)
+                _scopeTextBox.Text = scopeText;
+            _readOnlyToggle.Checked = snap.ReadOnly;
+        }
+        finally { _syncingRestrictions = false; }
+        bool restrictionsEditable = snap.SessionState != SessionState.Armed;
+        _scopeTextBox.Enabled = restrictionsEditable;
+        _scopeChooseButton.Enabled = restrictionsEditable;
+        _scopeClearButton.Enabled = restrictionsEditable;
+        _readOnlyToggle.Enabled = restrictionsEditable;
+        _restrictionStatusLabel.Text = snap.RestrictionText is null
+            ? "Phiên không giới hạn: AI có toàn quyền như cũ (vẫn qua phân quyền ALLOW/CONFIRM/DENY)."
+            : (snap.SessionState == SessionState.Armed
+                ? "Phiên đang chạy có giới hạn: " + snap.RestrictionText + "."
+                : "Mã phiên hiện tại có giới hạn: " + snap.RestrictionText +
+                  ". Đổi lựa chọn sẽ tạo mã mới, mã cũ hết hiệu lực.");
 
         _statusPill.SetStatus(snap.VisualState, snap.StatusText);
         _subtitleLabel.Text = snap.SubtitleText;
+        _syncingKeepAwake = true;
+        try { _keepAwakeToggle.Checked = snap.KeepAwakeEnabled; }
+        finally { _syncingKeepAwake = false; }
 
         if (snap.SessionState == SessionState.Armed)
         {
@@ -470,7 +662,10 @@ internal sealed class MainForm : Form
 
             _previewTitleLabel.Text = "Trạng thái phiên hiện tại:";
             _previewContentLabel.Text =
-                "Muse đã xác thực khóa phiên và đang được phép thao tác trên máy tính này. " +
+                (snap.RestrictionText is null
+                    ? "Muse đã xác thực khóa phiên và đang được phép thao tác trên máy tính này. "
+                    : "Muse đã xác thực khóa phiên với giới hạn: " + snap.RestrictionText +
+                      ". Lệnh ngoài giới hạn sẽ bị Agent chặn. ") +
                 "Mọi hành động xóa file, ghi đè, đọc clipboard hoặc giao dịch tiền đều bắt buộc hỏi bạn xác nhận. " +
                 "Bấm nút Dừng bên trên hoặc nhấn Ctrl + Alt + Shift + Esc bất kỳ lúc nào để ngắt ngay.";
 
@@ -508,7 +703,7 @@ internal sealed class MainForm : Form
             _primaryButton.Enabled = true;
 
             _previewTitleLabel.Text = "Xem trước nội dung sao chép (gồm câu hướng dẫn mẫu và mã phiên đầy đủ):";
-            _previewContentLabel.Text = SessionCode.BuildPreviewText(snap.SessionCode);
+            _previewContentLabel.Text = SessionCode.BuildPreviewText(snap.SessionCode, snap.Restrictions);
 
             _newCodeButton.Enabled = true;
             _stopButton.Enabled = true;
@@ -571,10 +766,15 @@ internal sealed class MainForm : Form
                 int upBtnH = S(32);
                 int upInnerW = contentW - upPadX * 2 - upBtnW - S(10);
                 int upTextH = UiTheme.MeasureWrappedTextHeight(_updateLabel.Text, _updateLabel.Font, upInnerW, S(20), S(4));
-                int upBannerH = Math.Max(upTextH, upBtnH) + upPadY * 2;
+                int upProgressH = _updateProgress.Visible ? S(14) : 0;
+                int upBannerH = Math.Max(upTextH, upBtnH) + upProgressH + upPadY * 2;
                 _updateBanner.Bounds = new Rectangle(padX, y, contentW, upBannerH);
-                _updateLabel.Bounds = new Rectangle(upPadX, upPadY, upInnerW, upBannerH - upPadY * 2);
-                _updateButton.Bounds = new Rectangle(contentW - upPadX - upBtnW, (upBannerH - upBtnH) / 2, upBtnW, upBtnH);
+                _updateLabel.Bounds = new Rectangle(upPadX, upPadY, upInnerW, upTextH);
+                _updateButton.Bounds = new Rectangle(contentW - upPadX - upBtnW, upPadY, upBtnW, upBtnH);
+                if (_updateProgress.Visible)
+                    _updateProgress.Bounds = new Rectangle(
+                        upPadX, upPadY + Math.Max(upTextH, upBtnH) + S(6),
+                        contentW - upPadX * 2, S(8));
                 y = _updateBanner.Bottom + S(14);
             }
 
@@ -607,6 +807,24 @@ internal sealed class MainForm : Form
             _previewContentLabel.Bounds = new Rectangle(prevPadX, prevPadY, prevInnerW, prevTextH);
             y = _previewCard.Bottom + S(18);
 
+            // 6b. Giới hạn phiên: thư mục được phép + chỉ đọc + dòng trạng thái giới hạn
+            _scopeHeaderLabel.Location = new Point(padX, y);
+            y = _scopeHeaderLabel.Bottom + S(6);
+            int scopeBtnW = Math.Max(S(118), TextRenderer.MeasureText(_scopeChooseButton.Text, _scopeChooseButton.Font).Width + S(22));
+            int scopeClearW = Math.Max(S(104), TextRenderer.MeasureText(_scopeClearButton.Text, _scopeClearButton.Font).Width + S(22));
+            int scopeTextW = Math.Max(S(140), contentW - scopeBtnW - scopeClearW - S(16));
+            _scopeTextBox.Bounds = new Rectangle(padX, y, scopeTextW, S(32));
+            _scopeChooseButton.Bounds = new Rectangle(padX + scopeTextW + S(8), y, scopeBtnW, S(32));
+            _scopeClearButton.Bounds = new Rectangle(_scopeChooseButton.Right + S(8), y, scopeClearW, S(32));
+            y += S(32) + S(8);
+            int readOnlyH = _readOnlyToggle.GetPreferredHeight(contentW);
+            _readOnlyToggle.Bounds = new Rectangle(padX, y, contentW, readOnlyH);
+            y = _readOnlyToggle.Bottom + S(6);
+            int restrictionTextH = UiTheme.MeasureWrappedTextHeight(
+                _restrictionStatusLabel.Text, _restrictionStatusLabel.Font, contentW, S(18), S(3));
+            _restrictionStatusLabel.Bounds = new Rectangle(padX, y, contentW, restrictionTextH);
+            y = _restrictionStatusLabel.Bottom + S(14);
+
             // 7. Hàng nút phụ
             int secBtnH = S(38);
             int newCodeW = Math.Max(S(134), TextRenderer.MeasureText(_newCodeButton.Text, _newCodeButton.Font).Width + S(28));
@@ -622,7 +840,12 @@ internal sealed class MainForm : Form
             int guideLeft = _historyLink.Right + S(6);
             int guideW = Math.Max(S(100), clientW - padX - guideLeft);
             _guideLink.Bounds = new Rectangle(guideLeft, y, guideW, secBtnH);
-            y = _newCodeButton.Bottom + S(16);
+            y = _newCodeButton.Bottom + S(10);
+
+            // 7b. Công tắc keep-awake
+            int keepAwakeH = _keepAwakeToggle.GetPreferredHeight(contentW);
+            _keepAwakeToggle.Bounds = new Rectangle(padX, y, contentW, keepAwakeH);
+            y = _keepAwakeToggle.Bottom + S(12);
 
             // 8. Chân cửa sổ: by Vinh Studio + Mời Vinh Studio một ly cà phê
             _footerDivider.Bounds = new Rectangle(padX, y, contentW, 1);
@@ -698,5 +921,12 @@ internal sealed record AgentUiSnapshot(
     string? SessionCode,
     TimeSpan CodeRemaining,
     string? NoticeMessage,
+    bool KeepAwakeEnabled = true,
     string? UpdateTag = null,
-    string? UpdateUrl = null);
+    string? UpdateUrl = null,
+    IReadOnlyList<string>? ScopeFolders = null,
+    bool ReadOnly = false)
+{
+    public SessionRestrictions Restrictions => SessionRestrictions.Create(ScopeFolders, ReadOnly);
+    public string? RestrictionText => Restrictions.IsUnrestricted ? null : Restrictions.DescribeVi();
+}

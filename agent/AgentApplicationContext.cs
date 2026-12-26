@@ -100,6 +100,11 @@ internal sealed class AgentApplicationContext : ApplicationContext
     private readonly PolicyEngine _policyEngine;
     private readonly MacroStore _macroStore;
     private readonly UpdateChecker _updateChecker;
+    private readonly UpdateInstaller _updateInstaller = new();
+    private bool _updateInProgress;
+    private readonly JobManager _jobs;
+    private readonly KeepAwakeService _keepAwake = new();
+    private DateTimeOffset? _lastPhysicalInputAt;
     private readonly WindowsCommandExecutor _executor;
     private readonly ActivityTrackingExecutor _activity;
     private readonly ControlBannerOverlay _overlay;
@@ -176,10 +181,16 @@ internal sealed class AgentApplicationContext : ApplicationContext
         _electronAccessibility = new ElectronAccessibility(_audit);
         _macroStore = new MacroStore(AppPaths.MacrosPath, _clock);
         AclHelper.TryRestrictFileToCurrentUser(AppPaths.MacrosPath, out _);
+        AppPaths.EnsureTrustedFoldersFile();
+        AclHelper.TryRestrictFileToCurrentUser(AppPaths.TrustedFoldersPath, out _);
         _updateChecker = new UpdateChecker(AppPaths.UpdateCheckPath);
         _policyFacts = new WindowsPolicyFacts(AppPaths.BaseDirectory, _uiService, _processes, _macroStore);
         _policyEngine = new PolicyEngine(_policyFacts);
 
+        _jobs = new JobManager(
+            _clock,
+            onProcessStarted: proc => _processes.Register(proc),
+            onAudit: (evt, fields) => TryWriteAudit(evt, fields));
         _executor = new WindowsCommandExecutor(
             _sessions,
             _config,
@@ -192,7 +203,9 @@ internal sealed class AgentApplicationContext : ApplicationContext
             _inputGuard,
             _audit,
             _macroStore,
-            () => _tcpServer?.BoundIpString);
+            () => _tcpServer?.BoundIpString,
+            jobs: _jobs,
+            isKeepAwakeActive: () => _keepAwake.IsActive);
 
         // Banner overlay trên cùng màn hình chính (click-through, loại khỏi ảnh chụp màn hình).
         // Bọc executor để biết "đang thực thi lệnh" mà không sửa CommandProcessor/WindowsCommandExecutor;
@@ -201,7 +214,11 @@ internal sealed class AgentApplicationContext : ApplicationContext
         _activity = new ActivityTrackingExecutor(_executor);
         _activity.BusyChanged += () => PostToUi(() => _overlay.SetExecuting(_activity.IsBusy));
 
-        _processor = new CommandProcessor(_sessions, _identity, _policyEngine, _activity, _audit, _clock);
+        _processor = new CommandProcessor(_sessions, _identity, _policyEngine, _activity, _audit, _clock,
+            confirmPrompter: new WindowsConfirmPrompter(
+                _uiSync,
+                () => _lastPhysicalInputAt,
+                () => _sessions.IsLocked));
         _processor.Notice += msg => PostToUi(() =>
         {
             _noticeMessage = msg;
@@ -229,6 +246,9 @@ internal sealed class AgentApplicationContext : ApplicationContext
             _captures.Clear();
             _captureService.ClearTileCache();
             _inputGuard.ReleaseAllModifiers();
+            // Job nền gắn với phiên đã duyệt nó: phiên kết thúc (mọi lý do) là hủy job + nhả keep-awake.
+            _jobs.CancelAll("session_ended_" + ended.Reason);
+            PostToUi(() => _keepAwake.Release());
             if (ended.Reason is EndReason.UserStop or EndReason.ScreenLocked or EndReason.Shutdown)
                 _processes.KillAllSpawned();
 
@@ -341,10 +361,20 @@ internal sealed class AgentApplicationContext : ApplicationContext
     {
         if (_exiting) return;
 
-        if (_sessions.State == SessionState.Armed && _inputGuard.DetectNewPhysicalInput())
-            _sessions.NotePhysicalInput();
+        // Theo dõi thao tác vật lý cả khi chưa Armed: mốc hiện diện cho popup duyệt CONFIRM
+        // (chỉ hiện popup khi người dùng đang trước máy; vắng mặt thì confirm_token như cũ).
+        if (_inputGuard.DetectNewPhysicalInput())
+        {
+            _lastPhysicalInputAt = DateTimeOffset.UtcNow;
+            if (_sessions.State == SessionState.Armed)
+                _sessions.NotePhysicalInput();
+        }
 
         _sessions.Tick();
+
+        // Keep-awake chỉ trong lúc Armed (kể cả đang paused vì người dùng chạm máy):
+        // đóng phiên/khóa/kill/tắt công tắc -> đối chiếu tại đây nhả trong tối đa 1 giây.
+        _keepAwake.Apply(_config.KeepAwake && _sessions.State == SessionState.Armed);
 
         // App chạy lâu ở khay hệ thống: mỗi giờ thử lại, UpdateChecker tự chặn ở mức 1 lần/ngày.
         if (DateTimeOffset.UtcNow - _lastUpdateCheckAttempt >= TimeSpan.FromHours(1))
@@ -405,6 +435,7 @@ internal sealed class AgentApplicationContext : ApplicationContext
 
     private void GenerateNewSessionCode()
     {
+        _lastPhysicalInputAt = DateTimeOffset.UtcNow;
         _noticeMessage = null;
         _sessions.RegenerateCode();
         TryWriteAudit("code_regenerated", new JsonObject());
@@ -427,10 +458,11 @@ internal sealed class AgentApplicationContext : ApplicationContext
         ShowTrayNotice("Đã dừng điều khiển ngay lập tức và hủy mã phiên cũ.");
     }
 
-    private void CompleteOnboarding(bool autostart, bool hotkeyEnabled)
+    private void CompleteOnboarding(bool autostart, bool hotkeyEnabled, bool keepAwake)
     {
         _config.Autostart = autostart;
         _config.HotkeyEnabled = hotkeyEnabled;
+        _config.KeepAwake = keepAwake;
         _config.OnboardingDone = true;
 
         AgentKeyStore.SaveConfigRestricted(_config, AppPaths.ConfigPath, out var cfgAclWarn);
@@ -441,6 +473,7 @@ internal sealed class AgentApplicationContext : ApplicationContext
         {
             ["autostart"] = autostart,
             ["hotkey_enabled"] = hotkeyEnabled,
+            ["keep_awake"] = keepAwake,
             ["hotkey_ok"] = hkOk,
             ["reg_err"] = regErr,
             ["cfg_acl_warn"] = cfgAclWarn,
@@ -449,6 +482,122 @@ internal sealed class AgentApplicationContext : ApplicationContext
         _mainForm?.Hide();
         RefreshAllUi();
         ShowTrayNotice("Muse PC Link đang chạy ở khay hệ thống. Nhấp đúp biểu tượng để mở.");
+    }
+
+    /// <summary>Công tắc keep-awake ở cửa sổ chính: lưu config cạnh exe + áp dụng ngay.</summary>
+    private void SetKeepAwake(bool enabled)
+    {
+        _lastPhysicalInputAt = DateTimeOffset.UtcNow;
+        if (_config.KeepAwake == enabled) return;
+        _config.KeepAwake = enabled;
+        AgentKeyStore.SaveConfigRestricted(_config, AppPaths.ConfigPath, out var cfgAclWarn);
+        TryWriteAudit("keep_awake_changed", new JsonObject
+        {
+            ["keep_awake"] = enabled,
+            ["cfg_acl_warn"] = cfgAclWarn,
+        });
+        _keepAwake.Apply(enabled && _sessions.State == SessionState.Armed);
+        RefreshAllUi();
+    }
+
+    /// <summary>
+    /// Người dùng chọn thư mục được phép / chỉ đọc trong cửa sổ chính: áp cho mã phiên kế tiếp
+    /// (mã đang chờ bị hủy, sinh mã mới mang giới hạn). Phiên đang chạy giữ nguyên giới hạn của nó.
+    /// </summary>
+    private void SetSessionRestrictions(string? scopeFolder, bool readOnly)
+    {
+        _lastPhysicalInputAt = DateTimeOffset.UtcNow;
+        var restrictions = SessionRestrictions.Create(
+            string.IsNullOrWhiteSpace(scopeFolder) ? null : new[] { scopeFolder }, readOnly);
+        if (restrictions.ScopeFolders.SequenceEqual(_sessions.NextRestrictions.ScopeFolders) &&
+            restrictions.ReadOnly == _sessions.NextRestrictions.ReadOnly)
+            return;
+        _sessions.SetNextRestrictions(restrictions);
+        TryWriteAudit("session_restrictions_changed", new JsonObject
+        {
+            ["scope"] = new JsonArray(restrictions.ScopeFolders
+                .Select(f => (JsonNode)JsonValue.Create(f)).ToArray()),
+            ["read_only"] = restrictions.ReadOnly,
+        });
+        RefreshAllUi();
+    }
+
+    /// <summary>
+    /// Cập nhật trực tiếp trong app khi người dùng bấm "Cập nhật ngay":
+    /// xác nhận (cảnh báo có thể chưa ký số) -> tải installer + checksums.txt -> kiểm SHA-256
+    /// (sai thì báo rõ, giữ bản cũ, không chạy file) -> kiểm Authenticode (chưa ký/không kiểm
+    /// chứng được thì cảnh báo + hỏi lại) -> sao lưu cấu hình -> chạy installer im lặng ->
+    /// đóng app để installer ghi đè và tự mở lại bản mới.
+    /// </summary>
+    private async Task StartUpdateAsync(IWin32Window owner, IProgress<UpdateProgress> progress)
+    {
+        if (_updateInProgress)
+            throw new InvalidOperationException("Đang có một lần cập nhật chạy dở; hãy chờ nó xong.");
+        _updateInProgress = true;
+        try
+        {
+            progress.Report(new UpdateProgress("Đang kiểm tra bản phát hành mới nhất…", 0));
+            var (info, fetchError) = await _updateChecker.FetchLatestAsync().ConfigureAwait(true);
+            if (info is null)
+                throw new InvalidOperationException(fetchError ?? "Không kiểm tra được bản mới. Bản hiện tại được giữ nguyên.");
+            if (!UpdateCheck.IsNewer(info.Tag, AppPaths.AgentVersion))
+                throw new InvalidOperationException(
+                    $"Bạn đang ở bản mới nhất ({AppPaths.AgentVersion}); bản phát hành mới nhất là {info.Tag}.");
+
+            string sessionNote = _sessions.State == SessionState.Armed
+                ? "\n\nLưu ý: đang có phiên điều khiển; cập nhật sẽ đóng ứng dụng và kết thúc phiên này."
+                : "";
+            var confirm = MessageBox.Show(owner,
+                $"Cập nhật Muse PC Link {AppPaths.AgentVersion} lên {info.Tag}?\n\n" +
+                "Ứng dụng sẽ tải bộ cài từ GitHub Release chính thức, kiểm tra SHA-256 đối chiếu " +
+                "checksums.txt, sao lưu config.json/macros.json/trusted-folders.json, rồi cài im lặng " +
+                "và tự đóng/mở lại.\n\n" +
+                "Lưu ý: bộ cài có thể CHƯA có chữ ký số Authenticode (Windows SmartScreen có thể cảnh báo); " +
+                "sau khi tải, ứng dụng sẽ kiểm tra chữ ký và cảnh báo rõ trước khi chạy nếu chưa ký." +
+                sessionNote,
+                AppPaths.AppDisplayName, MessageBoxButtons.YesNo, MessageBoxIcon.Question,
+                MessageBoxDefaultButton.Button2);
+            if (confirm != DialogResult.Yes)
+                throw new InvalidOperationException("Đã hủy cập nhật theo lựa chọn của bạn. Bản hiện tại được giữ nguyên.");
+
+            var prepared = await _updateInstaller.DownloadAndVerifyAsync(info, progress).ConfigureAwait(true);
+
+            if (!prepared.SignatureValid)
+            {
+                var unsignedConfirm = MessageBox.Show(owner,
+                    prepared.SignatureNoteVi + "\n\nVẫn chạy bộ cài để cập nhật lên " + info.Tag + "?",
+                    AppPaths.AppDisplayName, MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+                    MessageBoxDefaultButton.Button2);
+                if (unsignedConfirm != DialogResult.Yes)
+                    throw new InvalidOperationException(
+                        "Đã hủy cập nhật trước khi chạy bộ cài. Bản hiện tại được giữ nguyên.");
+            }
+            else
+            {
+                progress.Report(new UpdateProgress(prepared.SignatureNoteVi, 100));
+            }
+
+            progress.Report(new UpdateProgress("Đang sao lưu cấu hình và chạy bộ cài…", 100));
+            var backup = _updateInstaller.BackupAndLaunchInstaller(prepared);
+            TryWriteAudit("update_installer_launched", new JsonObject
+            {
+                ["from_version"] = AppPaths.AgentVersion,
+                ["to_tag"] = info.Tag,
+                ["installer"] = info.InstallerName,
+                ["signer"] = prepared.SignerSubject,
+                ["signature_valid"] = prepared.SignatureValid,
+                ["backup_dir"] = backup.BackupDirectory,
+                ["backup_files"] = new JsonArray(backup.CopiedFiles
+                    .Select(f => (JsonNode)JsonValue.Create(f)).ToArray()),
+            });
+            ShowTrayNotice($"Đang cài Muse PC Link {info.Tag}; ứng dụng sẽ tự đóng và mở lại.");
+            // Đóng app để installer ghi đè exe; installer mở lại app khi cài xong ([Run] WizardSilent).
+            PostToUi(RequestExit);
+        }
+        finally
+        {
+            _updateInProgress = false;
+        }
     }
 
     public void ShowMainWindow()
@@ -473,7 +622,10 @@ internal sealed class AgentApplicationContext : ApplicationContext
                 GenerateNewSessionCode,
                 () => TriggerEmergencyStop(fromHotkey: false),
                 ShowOnboardingWindow,
-                ShowHistoryWindow);
+                ShowHistoryWindow,
+                SetKeepAwake,
+                SetSessionRestrictions,
+                StartUpdateAsync);
         }
 
         _mainForm.RefreshView();
@@ -565,7 +717,9 @@ internal sealed class AgentApplicationContext : ApplicationContext
                     AgentPublicKey: _identity.PublicKeyBase64,
                     SessionSecret: Convert.ToBase64String(pending.Secret),
                     Machine: Environment.MachineName,
-                    ExpiresAt: pending.ExpiresAt.ToUnixTimeSeconds()));
+                    ExpiresAt: pending.ExpiresAt.ToUnixTimeSeconds(),
+                    Scope: pending.Restrictions.ScopeFolders,
+                    ReadOnly: pending.Restrictions.ReadOnly));
             }
         }
 
@@ -600,7 +754,10 @@ internal sealed class AgentApplicationContext : ApplicationContext
             visual = UiVisualState.Controlling;
             statusText = "Muse đang điều khiển";
             trayTip = "Muse PC Link — Muse đang điều khiển";
-            subtitle = $"Đã kết nối an toàn qua Tailscale ({tailnetIp}:{_config.Port}).";
+            subtitle = $"Đã kết nối an toàn qua Tailscale ({tailnetIp}:{_config.Port})." +
+                (_sessions.CurrentRestrictions.IsUnrestricted
+                    ? ""
+                    : " Giới hạn phiên: " + _sessions.CurrentRestrictions.DescribeVi() + ".");
         }
         else if (state == SessionState.Stopped)
         {
@@ -629,8 +786,11 @@ internal sealed class AgentApplicationContext : ApplicationContext
             SessionCode: encodedCode,
             CodeRemaining: remaining,
             NoticeMessage: _noticeMessage,
+            KeepAwakeEnabled: _config.KeepAwake,
             UpdateTag: _updateChecker.PendingUpdate?.Tag,
-            UpdateUrl: _updateChecker.PendingUpdate?.HtmlUrl);
+            UpdateUrl: _updateChecker.PendingUpdate?.HtmlUrl,
+            ScopeFolders: _sessions.CurrentRestrictions.ScopeFolders,
+            ReadOnly: _sessions.CurrentRestrictions.ReadOnly);
     }
 
     private void RefreshAllUi()
@@ -667,6 +827,7 @@ internal sealed class AgentApplicationContext : ApplicationContext
 
         try
         {
+            _overlay.SetRestrictionText(snap.RestrictionText);
             _overlay.Apply(mode);
             if (_overlay.CaptureExclusionChecked && !_overlayAffinityAudited)
             {
@@ -716,6 +877,8 @@ internal sealed class AgentApplicationContext : ApplicationContext
         try { _hotkeyWindow.Dispose(); } catch { }
         try { _overlay.Hide(); _overlay.Dispose(); } catch { }
 
+        try { _keepAwake.Release(); } catch { }
+        try { _jobs.Dispose(); } catch { }
         try { _electronAccessibility.DisableAfterSession("agent_exit"); } catch { }
 
         try

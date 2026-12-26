@@ -40,9 +40,13 @@ public sealed class PendingCode
     public DateTimeOffset CreatedAt { get; }
     public DateTimeOffset ExpiresAt { get; }
     public bool Used { get; internal set; }
+    /// <summary>Giới hạn phiên gắn với mã này (scope thư mục + chỉ đọc, v1.3.0).</summary>
+    public SessionRestrictions Restrictions { get; }
 
-    internal PendingCode(byte[] secret, DateTimeOffset created, DateTimeOffset expires)
+    internal PendingCode(byte[] secret, DateTimeOffset created, DateTimeOffset expires,
+        SessionRestrictions? restrictions = null)
     {
+        Restrictions = restrictions ?? SessionRestrictions.Unrestricted;
         Secret = secret; CreatedAt = created; ExpiresAt = expires;
     }
 
@@ -56,10 +60,14 @@ public sealed class ActiveSession
     public long LastSeq { get; internal set; }
     public DateTimeOffset OpenedAt { get; }
     public DateTimeOffset LastActivity { get; internal set; }
+    /// <summary>Giới hạn của phiên đang chạy (kế thừa từ mã phiên đã mở).</summary>
+    public SessionRestrictions Restrictions { get; }
 
-    internal ActiveSession(string id, byte[] key, long seq, DateTimeOffset now)
+    internal ActiveSession(string id, byte[] key, long seq, DateTimeOffset now,
+        SessionRestrictions? restrictions = null)
     {
         Id = id; ClaudePublicKey = key; LastSeq = seq; OpenedAt = now; LastActivity = now;
+        Restrictions = restrictions ?? SessionRestrictions.Unrestricted;
     }
 }
 
@@ -79,6 +87,9 @@ public sealed class SessionManager
     private const int MaxEnded = 64;
     private PendingCode? _pending;
     private ActiveSession? _active;
+    // Giới hạn người dùng đang chọn trong app cho mã phiên kế tiếp (giữ qua các lần sinh mã mới
+    // cho tới khi người dùng đổi lựa chọn; phiên đang chạy không bị ảnh hưởng).
+    private SessionRestrictions _nextRestrictions = SessionRestrictions.Unrestricted;
     private SessionState _state = SessionState.Ready;
     private DateTimeOffset _lastPhysicalInput = DateTimeOffset.MinValue;
 
@@ -109,7 +120,44 @@ public sealed class SessionManager
     private PendingCode NewCode()
     {
         var now = _clock.UtcNow;
-        return new PendingCode(RandomNumberGenerator.GetBytes(32), now, now + CodeLifetime);
+        return new PendingCode(RandomNumberGenerator.GetBytes(32), now, now + CodeLifetime, _nextRestrictions);
+    }
+
+    /// <summary>Giới hạn sẽ gắn cho mã phiên kế tiếp (lựa chọn hiện tại trong app).</summary>
+    public SessionRestrictions NextRestrictions
+    {
+        get { lock (_lock) return _nextRestrictions; }
+    }
+
+    /// <summary>
+    /// Người dùng đổi scope/chỉ đọc trong app: mã đang chờ bị hủy và sinh mã mới mang giới hạn mới
+    /// (mã cũ đã sao chép không dùng được nữa). Phiên đang Armed giữ nguyên giới hạn của nó;
+    /// lựa chọn mới áp cho mã kế tiếp sau khi phiên kết thúc.
+    /// </summary>
+    public void SetNextRestrictions(SessionRestrictions restrictions)
+    {
+        bool changed = false;
+        lock (_lock)
+        {
+            _nextRestrictions = restrictions ?? SessionRestrictions.Unrestricted;
+            if (_state is SessionState.Ready or SessionState.Stopped)
+            {
+                if (_pending is not null) CryptographicOperations.ZeroMemory(_pending.Secret);
+                _pending = NewCode();
+                changed = true;
+            }
+        }
+        if (changed) Changed?.Invoke();
+    }
+
+    /// <summary>Giới hạn hiệu lực hiện tại: của phiên đang chạy, hoặc của mã đang chờ.</summary>
+    public SessionRestrictions CurrentRestrictions
+    {
+        get
+        {
+            lock (_lock)
+                return _active?.Restrictions ?? _pending?.Restrictions ?? _nextRestrictions;
+        }
     }
 
     /// <summary>Lấy mã chờ hiện tại; tự sinh mới nếu hết hạn/đã dùng. Null khi Armed hoặc Locked.</summary>
@@ -195,7 +243,7 @@ public sealed class SessionManager
             code.Used = true;
             CryptographicOperations.ZeroMemory(code.Secret); // hủy bí mật: không mở phiên thứ hai bằng mã cũ
             _pending = null;
-            _active = new ActiveSession(sessionId, (byte[])claudePublicKey.Clone(), seq, now);
+            _active = new ActiveSession(sessionId, (byte[])claudePublicKey.Clone(), seq, now, code.Restrictions);
             _state = SessionState.Armed;
             LastEndReason = null;
             opened = _active;

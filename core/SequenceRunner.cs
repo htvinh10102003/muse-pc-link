@@ -570,6 +570,8 @@ public static class SequenceRunner
                     ["description"] = desc,
                     ["confirm_token"] = issued.Token,
                     ["expires_at"] = issued.ExpiresAt.ToUnixTimeSeconds(),
+                    ["machine"] = Environment.MachineName,
+                    ["target_machine"] = Environment.MachineName,
                     ["step_index"] = spec.Index,
                     ["completed"] = completed,
                     ["steps"] = stepResults,

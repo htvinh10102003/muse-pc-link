@@ -6,7 +6,8 @@ namespace MusePcLink;
 /// <summary>
 /// Tự kiểm tra bản mới qua GitHub Releases API, tối đa 1 lần/ngày:
 ///  - Mốc kiểm tra + tag mới nhất đã biết lưu trong update-check.json ở thư mục dữ liệu app.
-///  - Chỉ thông báo trong cửa sổ chính kèm nút mở trang tải; không tự tải hay chạy file nào.
+///  - Chỉ thông báo trong cửa sổ chính kèm nút "Cập nhật ngay"; không tự tải hay chạy file nào
+///    khi người dùng chưa bấm (tải/cài do UpdateInstaller, kiểm SHA-256 trước khi chạy).
 ///  - Lỗi mạng/HTTP/JSON đều im lặng (giữ nguyên trạng thái cũ, thử lại sau 24 giờ).
 ///  - Mốc kiểm tra được ghi ngay khi bắt đầu gọi mạng để cả lần gọi thất bại cũng tính vào giới hạn 1 lần/ngày.
 /// </summary>
@@ -63,7 +64,12 @@ internal sealed class UpdateChecker
                 bool isNewer;
                 lock (_lock)
                 {
-                    _state = _state with { LatestTag = info.Tag, HtmlUrl = info.HtmlUrl };
+                    _state = _state with
+                    {
+                        LatestTag = info.Tag, HtmlUrl = info.HtmlUrl,
+                        InstallerName = info.InstallerName, InstallerUrl = info.InstallerUrl,
+                        ChecksumsUrl = info.ChecksumsUrl,
+                    };
                     SaveStateLocked();
                     isNewer = UpdateCheck.IsNewer(info.Tag, AppPaths.AgentVersion);
                 }
@@ -79,6 +85,42 @@ internal sealed class UpdateChecker
                 lock (_lock) _checking = false;
             }
         });
+    }
+
+    /// <summary>
+    /// Lấy thông tin release mới nhất ngay lúc người dùng bấm "Cập nhật ngay" (không theo giới hạn
+    /// 1 lần/ngày của kiểm tra nền, vì đây là hành động chủ động). Lỗi mạng/HTTP -> null + lý do.
+    /// </summary>
+    public async Task<(UpdateInfo? Info, string? Error)> FetchLatestAsync(CancellationToken ct = default)
+    {
+        try
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, UpdateCheck.LatestReleaseApiUrl);
+            request.Headers.UserAgent.ParseAdd($"MusePCLink/{AppPaths.AgentVersion}");
+            request.Headers.Accept.ParseAdd("application/vnd.github+json");
+            using var response = await Http.SendAsync(request, ct).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode)
+                return (null, $"GitHub trả lỗi HTTP {(int)response.StatusCode} khi kiểm tra bản mới.");
+            string json = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            var info = UpdateCheck.TryParseRelease(json);
+            if (info is null)
+                return (null, "Không đọc được thông tin bản phát hành mới nhất từ GitHub.");
+            lock (_lock)
+            {
+                _state = _state with
+                {
+                    LatestTag = info.Tag, HtmlUrl = info.HtmlUrl,
+                    InstallerName = info.InstallerName, InstallerUrl = info.InstallerUrl,
+                    ChecksumsUrl = info.ChecksumsUrl,
+                };
+                SaveStateLocked();
+            }
+            return (info, null);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return (null, "Không kết nối được tới GitHub để tải bản cập nhật: " + ex.Message);
+        }
     }
 
     private static UpdateCheck.State LoadState(string path)

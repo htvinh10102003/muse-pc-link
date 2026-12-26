@@ -80,6 +80,7 @@ internal static class Win32Native
     public const uint SWP_NOOWNERZORDER = 0x0200;
 
     public const uint MONITOR_DEFAULTTOPRIMARY = 0x00000001;
+    public const uint MONITOR_DEFAULTTONEAREST = 0x00000002;
     public const int MDT_EFFECTIVE_DPI = 0;
 
     public const int SW_RESTORE = 9;
@@ -404,6 +405,15 @@ internal static class Win32Native
 
     [DllImport("kernel32.dll")]
     public static extern uint GetCurrentThreadId();
+
+    // ---------- Keep-awake + hiện diện người dùng ----------
+    public const uint ES_CONTINUOUS = 0x80000000;
+    public const uint ES_SYSTEM_REQUIRED = 0x00000001;
+    // Cố ý KHÔNG dùng ES_DISPLAY_REQUIRED: chỉ giữ hệ thống thức, không ép màn hình sáng.
+
+    /// <summary>Đặt trạng thái nguồn cho thread gọi (phải là thread sống lâu, vd UI thread).</summary>
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern uint SetThreadExecutionState(uint esFlags);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern IntPtr OpenProcess(uint processAccess, [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle, int processId);
@@ -777,6 +787,23 @@ internal static class Win32Native
         catch
         {
             return 100;
+        }
+    }
+
+    /// <summary>DPI hiệu dụng (%) của màn hình chứa điểm vật lý (x,y); null nếu không lấy được.</summary>
+    public static int? GetScalingPercentForPoint(int x, int y)
+    {
+        try
+        {
+            IntPtr hMon = MonitorFromPoint(new POINT(x, y), MONITOR_DEFAULTTONEAREST);
+            if (hMon == IntPtr.Zero) return null;
+            if (GetDpiForMonitor(hMon, MDT_EFFECTIVE_DPI, out uint dx, out _) != 0 || dx == 0)
+                return null;
+            return (int)Math.Round(dx * 100.0 / 96.0);
+        }
+        catch
+        {
+            return null;
         }
     }
 

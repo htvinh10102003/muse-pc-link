@@ -1,5 +1,5 @@
 # Muse PC Link
-*by Vinh Studio — phiên bản 1.2.0, mã nguồn mở (MIT)*
+*by Vinh Studio — phiên bản 1.3.0, mã nguồn mở (MIT)*
 
 ![Logo Muse PC Link](assets/logo-transparent.png)
 
@@ -8,6 +8,21 @@
 Tên gọi "Muse" là tên sản phẩm — **giao thức kết nối là giao thức mở**: bất kỳ AI nào có terminal, nằm trong cùng tailnet với máy Windows và nhận được mã phiên bạn gửi đều nối được qua cầu nối `bridge/muse_pc.py` (Python 3, chỉ thư viện chuẩn). Xem **[HUONG-DAN-CHO-AI.md](HUONG-DAN-CHO-AI.md)** (bản chung cho mọi AI: Muse, Claude Code/Desktop, Codex, Gemini CLI/Antigravity, Cursor/Windsurf/OpenClaw…) và **[HUONG-DAN-CHO-MUSE.md](HUONG-DAN-CHO-MUSE.md)** (phần riêng của Muse). Lưu ý: chat web thường (ChatGPT/Gemini/Claude trên trình duyệt) không có terminal nên **không** nối được — cần agent có terminal thật.
 
 ---
+
+**Mới ở 1.3.0** (gộp cả snapshot diff của 1.2.1: cùng một app/màn hình chỉ gửi dòng snapshot mới — `snapshot_mode: "diff"`, chuyển giao diện mới gửi đủ 60 dòng `"full"`, ép bằng `--snapshot full|diff|none`):
+
+1. **MCP gọn 6 tool**: adapter MCP chỉ còn 6 tool cốt lõi (`observe`/`interact`/`file_ops`/`shell`/`macro`/`machines`, chọn việc bằng `action`) thay bộ 20 tool cũ — schema `tools/list` giảm từ 6659 xuống 4870 byte.
+2. **CONFIRM nêu tên máy + popup duyệt trên máy**: mọi mô tả xác nhận bắt đầu bằng `[Máy: TÊN-MÁY]`; người dùng đang trước máy (có thao tác chuột/phím trong 5 phút) sẽ thấy popup duyệt ngay trên màn hình, bấm Duyệt là lệnh chạy luôn; vắng mặt thì quay về `confirm_token` qua chat như cũ.
+3. **Chắn rò rỉ rõ nhãn**: dữ liệu nhạy cảm chiều đọc che bằng nhãn `[REDACTED:API_KEY|JWT|CARD|OTP]`; số thẻ chỉ che khi qua kiểm tra Luhn (mã đơn/mã vạch dài không bị che nhầm). Thư mục tin cậy khai trong `trusted-folders.json` cạnh exe (mặc định rỗng) thì `file.read` trong đó không che.
+4. **Tìm file `file-search`**: tìm theo mẫu tên glob, lọc ngày sửa, tìm chuỗi trong nội dung text/CSV ngay trên máy — khỏi kéo cả thư mục về.
+5. **Giữ máy thức (keep-awake)**: trong lúc phiên hoạt động máy không ngủ (màn hình vẫn tắt được), hết phiên tự trả lại; công tắc trong cửa sổ chính, mặc định bật.
+6. **Popup duyệt CONFIRM** như mục 2, kèm lỗi rõ `confirm_denied` (từ chối) / `confirm_timeout` (hết hạn duyệt) / `confirm_busy` (đang có yêu cầu duyệt khác).
+7. **Job nền `job-start/status/cancel`**: lệnh dài chạy nền tối đa 30 phút/job, tối đa 4 job đồng thời, log giữ 1 MB/job đọc theo đoạn; phiên kết thúc là job bị hủy.
+8. **Đọc tài liệu `doc-read`**: trích văn bản PDF/DOCX ngay trên máy (mặc định 20 trang, trần 100 trang/200.000 ký tự), lỗi rõ khi PDF scan không có lớp chữ hoặc bị mã hóa.
+9. **Xuất/nhập macro**: `macro-export` ra JSON, `macro-import` xem trước danh sách/trùng tên rồi mới ghi; trùng tên chọn `skip` (mặc định) / `overwrite` (cần xác nhận) / `rename`.
+10. **Giới hạn phiên theo thư mục + chỉ đọc**: khi tạo mã phiên, chọn thư mục được phép (tùy chọn, để trống = như cũ) và/hoặc bật **Phiên chỉ đọc** ngay trong cửa sổ chính. Agent chặn cứng lệnh ngoài thư mục và mọi thao tác ghi/giao diện ở phiên chỉ đọc; banner và trạng thái hiện rõ giới hạn.
+11. **Đa màn hình + cắt vùng chụp**: `capture --monitor N --crop x,y,w,h` chụp đúng màn hình/vùng cần xem theo pixel vật lý; `status` liệt kê `monitors` (index, bounds, màn hình chính, scaling).
+12. **Cập nhật trực tiếp trong app**: banner bản mới có nút **Cập nhật ngay** — bấm mới tải bộ cài từ GitHub Release, kiểm SHA-256 đối chiếu `checksums.txt`, sao lưu cấu hình, cài im lặng và tự mở lại. Sai checksum/lỗi tải thì báo rõ, giữ bản cũ, không chạy file; không bao giờ tự cập nhật khi chưa bấm.
 
 **Mới ở 1.2.0:** bộ cài một chạm (không cần admin) + app tự báo bản mới; lịch sử phiên trong app; macro việc lặp; điều khiển hai máy nhà/công ty song song; OCR tiếng Việt; adapter MCP cho Claude Desktop/Cursor/VS Code; chắn rò rỉ dữ liệu nhạy cảm chiều đọc; sửa file theo khối có sao lưu `.bak`.
 
@@ -67,6 +82,10 @@ Nhấp đúp vào biểu tượng **Muse PC Link** ở khay hệ thống (gần 
 
 Khi cần mở phiên mới cho Muse, bạn chỉ cần mở cửa sổ chính, bấm **Sao chép mã phiên + hướng dẫn cho Muse** và dán vào khung chat. Nội dung sao chép đã bao gồm sẵn cả câu dặn dò chuẩn và toàn bộ mã phiên `muse-pc://...`.
 
+**Giới hạn phiên (tùy chọn, từ 1.3.0):** trong cửa sổ chính, mục **Giới hạn phiên** cho chọn **thư mục được phép** (để trống = không giới hạn như cũ) và công tắc **Phiên chỉ đọc** (AI chỉ quan sát/đọc). Đổi lựa chọn sẽ tạo mã phiên mới — mã cũ hết hiệu lực. Giới hạn hiện rõ dưới mục chọn, trong câu sao chép gửi AI, trên banner khi phiên chạy và trong `status` (`scope`/`read_only`).
+
+**Cập nhật bản mới (từ 1.3.0):** khi có bản mới, banner trong cửa sổ chính hiện nút **Cập nhật ngay**. Chỉ khi bạn bấm, app mới hỏi xác nhận (kèm cảnh báo bộ cài có thể chưa ký số), tải bộ cài + `checksums.txt` từ GitHub Release chính thức với thanh tiến trình, kiểm SHA-256 (sai là dừng, giữ bản cũ), kiểm chữ ký Authenticode (chưa ký sẽ cảnh báo và hỏi lại), sao lưu `config.json`/`macros.json`/`trusted-folders.json` vào `backups/update-<thời gian>/` cạnh exe, rồi cài im lặng theo người dùng và tự đóng/mở lại.
+
 *(Ở chân cửa sổ chính cạnh dòng `by Vinh Studio` có mục **Mời Vinh Studio một ly cà phê** — hoàn toàn tự nguyện, chỉ mở mã QR khi bạn chủ động bấm vào và không bao giờ tự bật làm phiền).*
 
 ### Banner trên cùng màn hình (từ phiên bản 1.1.0)
@@ -103,6 +122,7 @@ Khi dừng hoặc khóa máy, Muse PC Link sẽ hủy phiên ngay lập tức, n
 
 ### Những việc Muse PC Link bảo vệ cứng trên máy bạn
 - **Bắt buộc hỏi bạn xác nhận trước**: Xóa file/thư mục (chuyển vào Thùng rác), ghi đè file đã có, đọc nội dung Clipboard, bấm các nút giao diện liên quan đến tiền bạc/thanh toán/mua hàng/xóa/gỡ cài đặt, gõ lệnh có xuống dòng vào cửa sổ Terminal, đóng cửa sổ bằng `Alt + F4`, tắt hoặc khởi động lại máy.
+- **Giới hạn phiên bạn chọn**: thư mục được phép + chỉ đọc (mục 4) được Agent cưỡng chế cứng — lệnh file/shell/tài liệu/tìm kiếm ngoài thư mục bị chặn; phiên chỉ đọc chặn mọi ghi/xóa/shell/job/thao tác giao diện, chỉ còn quan sát/đọc (đọc clipboard vẫn phải xác nhận như cũ).
 - **Cấm tuyệt đối (không bao giờ thực thi)**:
   - Điền hoặc gõ chữ vào **ô mật khẩu**.
   - Đọc kho mật khẩu Windows Credential Manager, tệp mật khẩu/cookie trình duyệt (Chrome, Edge, Firefox...), thư mục `.ssh`, `.aws`, `.gnupg`, kho mật khẩu `*.kdbx`, các tệp `.env`, cũng như chính thư mục chứa `MusePCLink.exe`, khóa và nhật ký.
@@ -146,7 +166,7 @@ python bridge/muse_pc.py selftest
 dotnet publish agent/MusePcLink.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o dist/app
 ```
 
-CI trên GitHub Actions (`.github/workflows/build.yml`) build agent, chạy tests và đóng gói `win-x64` single-file; đẩy tag `v*` sẽ tạo bản phát hành kèm file zip.
+CI trên GitHub Actions (`.github/workflows/build.yml`) build agent, chạy core tests + Bridge/MCP selftest và đóng gói `win-x64` single-file kèm bộ cài Inno Setup; đẩy tag `v*` sẽ tạo bản phát hành kèm zip, bộ cài và `checksums.txt` (SHA-256 của zip + bộ cài, để cập nhật trong app đối chiếu trước khi chạy).
 
 ### Ký số
 

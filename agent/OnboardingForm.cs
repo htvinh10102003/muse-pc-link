@@ -9,7 +9,7 @@ namespace MusePcLink;
 ///    và dò Connected mỗi 2 giây. Lỗi hiện tiếng Việt ngắn + nút Thử lại.
 ///  - Màn 2: Mã phiên + nút sao chép kèm hướng dẫn + nhắc gửi kèm HUONG-DAN-CHO-AI.md lần đầu.
 ///    Tự chờ Muse kết nối (phiên ARMED) để tự chuyển sang Màn 3 (bỏ qua nếu đã có phiên active).
-///  - Màn 3: Hoàn tất + tóm tắt trạng thái + 2 công tắc chọn sẵn (HKCU Run + phím dừng khẩn cấp) + nút "Xong".
+///  - Màn 3: Hoàn tất + tóm tắt trạng thái + 3 công tắc chọn sẵn (HKCU Run + phím dừng khẩn cấp + giữ máy thức) + nút "Xong".
 ///  - Chân cửa sổ: dòng thương hiệu tinh tế "by Vinh Studio" (không hiện popup donate trên onboarding).
 ///  - Toàn bộ 3 màn đều tự tính bố cục theo nội dung và DPI (100%, 125%, 150%, 200%) không tràn/cắt chữ.
 /// </summary>
@@ -20,7 +20,7 @@ internal sealed class OnboardingForm : Form
     private readonly TailnetTcpServer _tcpServer;
     private readonly AgentConfig _config;
     private readonly Func<AgentUiSnapshot> _getSnapshot;
-    private readonly Action<bool, bool> _onCompleteOnboarding;
+    private readonly Action<bool, bool, bool> _onCompleteOnboarding;
 
     private readonly BrandLogoControl _logoControl;
     private readonly Label _appTitleLabel;
@@ -64,6 +64,7 @@ internal sealed class OnboardingForm : Form
     private readonly Label _s3SummaryLabel;
     private readonly ToggleOptionRow _s3AutostartToggle;
     private readonly ToggleOptionRow _s3HotkeyToggle;
+    private readonly ToggleOptionRow _s3KeepAwakeToggle;
     private readonly Label _s3TrayHint;
     private readonly ModernButton _s3DoneButton;
 
@@ -84,7 +85,7 @@ internal sealed class OnboardingForm : Form
         TailnetTcpServer tcpServer,
         AgentConfig config,
         Func<AgentUiSnapshot> getSnapshot,
-        Action<bool, bool> onCompleteOnboarding)
+        Action<bool, bool, bool> onCompleteOnboarding)
     {
         _tailscale = tailscale;
         _sessions = sessions;
@@ -360,7 +361,7 @@ internal sealed class OnboardingForm : Form
         _s3SummaryCard.Controls.Add(_s3SummaryLabel);
         _screen3Panel.Controls.Add(_s3SummaryCard);
 
-        // 2 công tắc mặc định chọn sẵn theo SPEC.md
+        // 3 công tắc mặc định chọn sẵn
         _s3AutostartToggle = new ToggleOptionRow(
             title: "Tự khởi động cùng Windows",
             subtitle: "Tự chạy ở khay hệ thống khi bạn đăng nhập máy tính (HKCU Run)",
@@ -372,6 +373,12 @@ internal sealed class OnboardingForm : Form
             subtitle: "Ngắt phiên điều khiển của Muse ngay lập tức từ bất kỳ cửa sổ nào",
             initialChecked: _config.OnboardingDone ? _config.HotkeyEnabled : true);
         _screen3Panel.Controls.Add(_s3HotkeyToggle);
+
+        _s3KeepAwakeToggle = new ToggleOptionRow(
+            title: "Giữ máy thức khi Muse đang điều khiển",
+            subtitle: "Không để máy ngủ trong lúc phiên hoạt động (màn hình vẫn tắt được); hết phiên tự trả lại",
+            initialChecked: _config.OnboardingDone ? _config.KeepAwake : true);
+        _screen3Panel.Controls.Add(_s3KeepAwakeToggle);
 
         _s3TrayHint = new Label
         {
@@ -572,7 +579,7 @@ internal sealed class OnboardingForm : Form
         if (string.IsNullOrEmpty(snap.SessionCode)) return;
         try
         {
-            Clipboard.SetText(SessionCode.BuildShareText(snap.SessionCode));
+            Clipboard.SetText(SessionCode.BuildShareText(snap.SessionCode, snap.Restrictions));
             _s2CopiedFeedback = true;
             _s2CopyButton.Text = "Đã sao chép — hãy dán gửi cho Muse";
         }
@@ -646,7 +653,7 @@ internal sealed class OnboardingForm : Form
                     _s2CodeBox.SelectionLength = 0;
                     _s2CopiedFeedback = false;
                 }
-                _s2PreviewLabel.Text = SessionCode.BuildPreviewText(snap.SessionCode);
+                _s2PreviewLabel.Text = SessionCode.BuildPreviewText(snap.SessionCode, snap.Restrictions);
                 _s2CopyButton.Enabled = true;
                 if (!_s2CopiedFeedback)
                     _s2CopyButton.Text = "Sao chép mã phiên + hướng dẫn cho Muse";
@@ -859,7 +866,11 @@ internal sealed class OnboardingForm : Form
 
         int t2H = _s3HotkeyToggle.GetPreferredHeight(contentW);
         _s3HotkeyToggle.Bounds = new Rectangle(0, y, contentW, t2H);
-        y = _s3HotkeyToggle.Bottom + S(12);
+        y = _s3HotkeyToggle.Bottom + S(10);
+
+        int t3H = _s3KeepAwakeToggle.GetPreferredHeight(contentW);
+        _s3KeepAwakeToggle.Bounds = new Rectangle(0, y, contentW, t3H);
+        y = _s3KeepAwakeToggle.Bottom + S(12);
 
         int trayH = UiTheme.MeasureWrappedTextHeight(_s3TrayHint.Text, _s3TrayHint.Font, contentW, S(20), S(4));
         _s3TrayHint.Bounds = new Rectangle(0, y, contentW, trayH);
@@ -871,7 +882,7 @@ internal sealed class OnboardingForm : Form
 
     private void OnScreen3DoneClicked(object? sender, EventArgs e)
     {
-        _onCompleteOnboarding(_s3AutostartToggle.Checked, _s3HotkeyToggle.Checked);
+        _onCompleteOnboarding(_s3AutostartToggle.Checked, _s3HotkeyToggle.Checked, _s3KeepAwakeToggle.Checked);
         Close();
     }
 }

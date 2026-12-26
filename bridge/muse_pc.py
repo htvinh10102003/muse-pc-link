@@ -9,8 +9,10 @@ Chức năng:
   - Kết nối TCP qua proxy Tailscale (đọc HTTPS_PROXY, đổi cổng sang 3130, HTTP CONNECT tới host:port).
   - Đầy đủ lệnh con: connect, pubkey, status, windows, snapshot, tree, find, ocr, capture, focus,
     invoke, set-value, click-element, act, click, type, paste, hotkey, scroll, sequence, launch,
-    file-list, file-read, file-write, file-delete, file-move, file-mkdir, shell, clipboard-read,
-    clipboard-write, shutdown, raw, selftest.
+    file-list, file-read, file-write, file-delete, file-move, file-mkdir, file-search, doc-read,
+    shell, job-start, job-status, job-cancel, clipboard-read,
+    clipboard-write, shutdown, raw, selftest. v1.3.0: macro-export/macro-import, capture
+    --monitor/--crop, mã phiên mang scope/read-only.
   - v1.1.0 tiết kiệm token: JSON in ra mặc định gọn một dòng (thêm --pretty ở cấp toàn cục
     trước lệnh con hoặc ngay trong từng lệnh để in thụt lề), find mặc định tối đa 5 kết quả,
     capture mặc định max-width 1024 (thêm --force để bỏ qua tile-diff unchanged phía Agent),
@@ -43,7 +45,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional, Tuple
 
 SESSION_CODE_PREFIX = "muse-pc://"
-BRIDGE_VERSION = "1.2.0"
+BRIDGE_VERSION = "1.3.0"
 
 # Console Windows mặc định cp1252 không in được tiếng Việt; ép UTF-8 cho stdout/stderr.
 for _stream in (sys.stdout, sys.stderr):
@@ -301,6 +303,11 @@ def encode_session_code(info: dict[str, Any]) -> str:
         "machine": str(info.get("machine", "")),
         "expires_at": int(info["expires_at"]),
     }
+    scope = info.get("scope")
+    if isinstance(scope, list) and scope:
+        payload["scope"] = [str(x) for x in scope]
+    if info.get("read_only"):
+        payload["read_only"] = True
     return SESSION_CODE_PREFIX + b64url_encode(canonical_json_bytes(payload))
 
 
@@ -336,6 +343,9 @@ def decode_session_code(code: str) -> dict[str, Any]:
         b64_decode_exact(obj.get("session_secret"), 32, "session_secret")
     except ValueError as exc:
         raise BridgeError("invalid_session_code", str(exc)) from exc
+    scope_raw = obj.get("scope")
+    scope = [str(x).strip() for x in scope_raw if isinstance(x, str) and str(x).strip()] \
+        if isinstance(scope_raw, list) else []
     return {
         "v": 1,
         "host": host.strip(),
@@ -344,6 +354,9 @@ def decode_session_code(code: str) -> dict[str, Any]:
         "session_secret": obj["session_secret"],
         "machine": str(machine) if machine is not None else "",
         "expires_at": expires_at,
+        # Giới hạn phiên v1.3.0; mã cũ không có -> scope rỗng, read_only False (toàn quyền).
+        "scope": scope,
+        "read_only": obj.get("read_only") is True,
     }
 
 
@@ -520,6 +533,8 @@ def list_targets(home: Optional[Path] = None) -> dict[str, Any]:
                     "connected_at": int(obj["connected_at"]) if isinstance(obj.get("connected_at"), int) else mtime,
                     "updated_at": int(obj["updated_at"]) if isinstance(obj.get("updated_at"), int) else mtime,
                     "expires_at": obj.get("expires_at") if isinstance(obj.get("expires_at"), int) else None,
+                    "scope": obj.get("scope") if isinstance(obj.get("scope"), list) else [],
+                    "read_only": bool(obj.get("read_only")),
                 }
             )
         except Exception as exc:
@@ -827,18 +842,59 @@ _OPEN_FAILED_CODES = frozenset(
 )
 
 
+# Lệnh có thể bị PolicyEngine xếp CONFIRM: khi không kèm confirm_token, Agent có thể hiện
+# popup duyệt trên Windows và chờ tối đa hạn confirm (10 phút) trong cùng vòng gọi, nên
+# deadline + timeout socket của Bridge phải chứa cả thời gian chờ duyệt đó. Kèm
+# confirm_token rồi thì không chờ popup nữa.
+_CONFIRM_POPUP_WAIT_MS = 600_000
+_CONFIRM_CAPABLE_METHODS = frozenset({
+    "ui.invoke", "ui.set_value", "ui.click_element", "ui.act",
+    "input.click", "input.type", "input.paste", "input.hotkey", "input.sequence",
+    "clipboard.read", "file.write", "file.patch", "file.delete", "file.move",
+    "macro.run", "shell.exec", "job.start", "system.shutdown",
+})
+
+
 def _budget_ms_for(method: str, params: dict[str, Any]) -> int:
     if method == "shell.exec":
         tms = params.get("timeout_ms")
         base = int(tms) if isinstance(tms, int) and tms > 0 else 30000
-        return max(30000, min(base, 120000) + 15000)
-    if method == "macro.run":
-        return 120000
-    if method == "input.sequence":
-        return 60000
-    if method.startswith("file."):
-        return 45000
-    return 30000
+        budget = max(30000, min(base, 120000) + 15000)
+    elif method == "macro.run":
+        budget = 120000
+    elif method == "input.sequence":
+        budget = 60000
+    elif method == "doc.read":
+        budget = 75000
+    elif method.startswith("file.") or method.startswith("job."):
+        budget = 45000
+    else:
+        budget = 30000
+    if method in _CONFIRM_CAPABLE_METHODS and not params.get("confirm_token"):
+        budget += _CONFIRM_POPUP_WAIT_MS
+    return budget
+
+
+def annotate_target(resp: dict[str, Any], target_name: str, machine: Any = None) -> dict[str, Any]:
+    """
+    Chèn target/machine rõ ràng vào JSON kết quả Bridge (sau khi đã xác minh chữ ký Agent):
+    phong bì ngoài có target + machine, result (nếu là object) cũng có target/machine nếu
+    Agent chưa tự ghi. Nhờ vậy mọi kết quả/CONFIRM đều biết đang nói về máy nào (nha/cty).
+    """
+    result = resp.get("result") if isinstance(resp.get("result"), dict) else None
+    machine_name = ""
+    if result and isinstance(result.get("machine"), str) and result["machine"]:
+        machine_name = result["machine"]
+    elif isinstance(machine, str) and machine:
+        machine_name = machine
+    resp.setdefault("target", target_name)
+    if machine_name:
+        resp.setdefault("machine", machine_name)
+    if result is not None:
+        result.setdefault("target", target_name)
+        if machine_name:
+            result.setdefault("machine", machine_name)
+    return resp
 
 
 def send_agent_command(
@@ -943,7 +999,7 @@ def send_agent_command(
         session["opened"] = True
         write_json_600(sp, session)
 
-    return resp
+    return annotate_target(resp, target_name, session.get("machine"))
 
 
 # =============================================================================
@@ -1096,16 +1152,57 @@ def build_ocr_params(hwnd: Optional[str] = None, compact: bool = False) -> dict[
     return prms
 
 
+def parse_crop_rect(raw: Any) -> dict[str, int]:
+    """--crop x,y,w,h (pixel vật lý tương đối với màn hình được chọn) -> crop_rect {x,y,w,h}."""
+    if isinstance(raw, dict):
+        try:
+            x, y, w, h = (int(raw[k]) for k in ("x", "y", "w", "h"))
+        except (KeyError, TypeError, ValueError):
+            raise BridgeError("bad_cli_args", "crop_rect phải có đủ x, y, w, h là số nguyên.")
+    elif isinstance(raw, (list, tuple)) and len(raw) == 4:
+        try:
+            x, y, w, h = (int(v) for v in raw)
+        except (TypeError, ValueError):
+            raise BridgeError("bad_cli_args", "--crop phải dạng x,y,w,h với số nguyên, vd: --crop 0,0,800,600.")
+    elif isinstance(raw, str):
+        parts = [part.strip() for part in raw.split(",")]
+        if len(parts) != 4:
+            raise BridgeError("bad_cli_args", "--crop phải dạng x,y,w,h, vd: --crop 0,0,800,600.")
+        try:
+            x, y, w, h = (int(part) for part in parts)
+        except ValueError:
+            raise BridgeError("bad_cli_args", "--crop phải dạng x,y,w,h với số nguyên, vd: --crop 0,0,800,600.")
+    else:
+        raise BridgeError("bad_cli_args", "--crop phải dạng x,y,w,h, vd: --crop 0,0,800,600.")
+    if x < 0 or y < 0 or w <= 0 or h <= 0:
+        raise BridgeError("bad_cli_args", "--crop không hợp lệ: x,y >= 0 và w,h > 0 (pixel vật lý).")
+    return {"x": x, "y": y, "w": w, "h": h}
+
+
 def build_capture_params(
     hwnd: Optional[str] = None,
     max_width: Optional[int] = None,
     elements: bool = False,
     force: bool = False,
+    monitor_index: Optional[int] = None,
+    crop: Any = None,
 ) -> dict[str, Any]:
-    """screen.capture: mặc định max_width=1024; --force bỏ qua tile-diff (luôn trả ảnh kể cả unchanged)."""
+    """screen.capture: mặc định max_width=1024; --force bỏ qua tile-diff (luôn trả ảnh kể cả unchanged).
+    monitor_index chọn màn hình (system.status.monitors), crop cắt vùng pixel vật lý trên màn hình đó."""
     prms: dict[str, Any] = {}
+    if hwnd is not None and (monitor_index is not None or crop is not None):
+        raise BridgeError(
+            "bad_cli_args",
+            "Không dùng hwnd chung với --monitor/--crop: chụp cửa sổ (hwnd) hoặc màn hình/vùng cắt (--monitor/--crop).",
+        )
     if hwnd is not None:
         prms["hwnd"] = _parse_int_auto(hwnd, "hwnd")
+    if monitor_index is not None:
+        if isinstance(monitor_index, bool) or not isinstance(monitor_index, int) or monitor_index < 0:
+            raise BridgeError("bad_cli_args", "--monitor phải là số nguyên >= 0 (xem status -> monitors).")
+        prms["monitor_index"] = monitor_index
+    if crop is not None:
+        prms["crop_rect"] = parse_crop_rect(crop)
     if max_width is None:
         prms["max_width"] = DEFAULT_CAPTURE_MAX_WIDTH
     else:
@@ -1196,6 +1293,62 @@ def build_macro_name_params(name: str, confirm_token: Optional[str] = None) -> d
     return _with_confirm({"name": validate_macro_name(name)}, confirm_token)
 
 
+def build_macro_export_params(names: Optional[list[str]] = None) -> dict[str, Any]:
+    """macro.export: names rỗng/thiếu = xuất tất cả macro phía Agent."""
+    if not names:
+        return {}
+    return {"names": [validate_macro_name(n) for n in names]}
+
+
+MACRO_IMPORT_MODES = ("skip", "overwrite", "rename")
+
+
+def parse_macro_import_file(file_opt: str) -> list[dict[str, Any]]:
+    """
+    Đọc file export macro cho macro-import: {"macros":[{"name","description","steps"}, ...]}
+    (đúng dạng macro-export --out ghi ra). Validate cơ bản phía Bridge; Agent validate chặt như macro.save.
+    """
+    fp = Path(file_opt)
+    if not fp.is_file():
+        raise BridgeError("bad_cli_args", f"Không tìm thấy file macro để nhập: {fp}")
+    try:
+        parsed = parse_strict_json(fp.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise BridgeError("bad_cli_args", f"JSON macro nhập không hợp lệ: {exc}") from exc
+    macros = parsed.get("macros") if isinstance(parsed, dict) else None
+    if not isinstance(macros, list) or not macros:
+        raise BridgeError(
+            "bad_cli_args",
+            'File nhập macro phải dạng {"macros":[{"name","description","steps"}, ...]} (từ macro-export).',
+        )
+    for idx, item in enumerate(macros):
+        if not isinstance(item, dict):
+            raise BridgeError("bad_cli_args", f"Macro thứ {idx + 1} trong file nhập không phải object.")
+        validate_macro_name(item.get("name"))
+        validate_macro_steps(item.get("steps"))
+        if "description" in item and item["description"] is not None and not isinstance(item["description"], str):
+            raise BridgeError("bad_cli_args", f"Macro thứ {idx + 1}: description phải là chuỗi.")
+    return macros
+
+
+def build_macro_import_params(
+    macros: list[dict[str, Any]],
+    mode: Optional[str] = None,
+    preview: bool = False,
+    confirm_token: Optional[str] = None,
+) -> dict[str, Any]:
+    """macro.import: mode skip (mặc định)|overwrite|rename; preview=true chỉ xem trước, không ghi."""
+    normalized_mode = (mode or "skip").strip().lower()
+    if normalized_mode not in MACRO_IMPORT_MODES:
+        raise BridgeError("bad_cli_args", "--mode phải là skip, overwrite hoặc rename (mặc định skip).")
+    if not isinstance(macros, list) or not macros:
+        raise BridgeError("bad_cli_args", "Danh sách macro nhập rỗng.")
+    prms: dict[str, Any] = {"macros": macros, "mode": normalized_mode}
+    if preview:
+        prms["preview"] = True
+    return _with_confirm(prms, confirm_token)
+
+
 def _read_local_text_exact(file_opt: str, label: str) -> str:
     fp = Path(file_opt)
     if not fp.is_file():
@@ -1232,6 +1385,100 @@ def build_file_patch_params(
         raise BridgeError("bad_cli_args", "Thiếu đường dẫn file cho file-patch.")
     prms: dict[str, Any] = {"path": path, "old_text": search_text, "new_text": replace_text}
     return _with_confirm(prms, confirm_token)
+
+
+def build_file_search_params(
+    root: Optional[str] = None,
+    pattern: Optional[str] = None,
+    content_query: Optional[str] = None,
+    modified_after: Optional[str] = None,
+    modified_before: Optional[str] = None,
+    within_days: Optional[int] = None,
+    max_results: Optional[int] = None,
+    max_content_bytes: Optional[int] = None,
+    recursive: Optional[bool] = None,
+) -> dict[str, Any]:
+    """file.search: root bắt buộc; pattern glob tên file; lọc ngày sửa; tìm chuỗi trong text/CSV."""
+    if not isinstance(root, str) or not root.strip():
+        raise BridgeError("bad_cli_args", "file-search bắt buộc truyền thư mục gốc (root).")
+    prms: dict[str, Any] = {"root": root}
+    if pattern:
+        if "/" in pattern or "\\" in pattern:
+            raise BridgeError("bad_cli_args", "--pattern là glob trên tên file (vd *.csv), không chứa dấu / hoặc \\.")
+        prms["pattern"] = pattern
+    if content_query:
+        if len(content_query) > 500:
+            raise BridgeError("bad_cli_args", "--content-query tối đa 500 ký tự.")
+        prms["content_query"] = content_query
+    if modified_after:
+        prms["modified_after"] = modified_after
+    if modified_before:
+        prms["modified_before"] = modified_before
+    if within_days is not None:
+        if not (1 <= within_days <= 3650):
+            raise BridgeError("bad_cli_args", "--within-days phải trong khoảng 1..3650.")
+        prms["within_days"] = within_days
+    if max_results is not None:
+        if max_results <= 0:
+            raise BridgeError("bad_cli_args", "--max-results phải là số nguyên dương (mặc định 100, trần 500).")
+        prms["max_results"] = min(max_results, 500)
+    if max_content_bytes is not None:
+        if max_content_bytes <= 0:
+            raise BridgeError("bad_cli_args", "--max-content-bytes phải là số nguyên dương (mặc định 1048576, trần 5242880).")
+        prms["max_content_bytes"] = min(max_content_bytes, 5 * 1024 * 1024)
+    if recursive is not None:
+        prms["recursive"] = bool(recursive)
+    return prms
+
+
+def build_job_start_params(
+    argv: list[str],
+    cwd: Optional[str] = None,
+    timeout_ms: Optional[int] = None,
+    confirm_token: Optional[str] = None,
+) -> dict[str, Any]:
+    """Params job.start: như shell.exec nhưng job chạy nền (timeout_ms = thời gian chạy tối đa, trần 30 phút)."""
+    if not argv or not all(isinstance(a, str) and a for a in argv[:1]):
+        raise BridgeError("bad_cli_args", "job-start bắt buộc có lệnh sau '--', vd: job-start -- git pull")
+    params: dict[str, Any] = {"argv": list(argv)}
+    if cwd:
+        params["cwd"] = cwd
+    if timeout_ms is not None:
+        if isinstance(timeout_ms, bool) or not isinstance(timeout_ms, int) or not (1 <= timeout_ms <= 1_800_000):
+            raise BridgeError("bad_cli_args", "--timeout-ms của job-start phải trong khoảng 1..1800000 (30 phút).")
+        params["timeout_ms"] = timeout_ms
+    return _with_confirm(params, confirm_token)
+
+
+def build_job_status_params(job_id: str, offset: Optional[int] = None) -> dict[str, Any]:
+    if not job_id or not isinstance(job_id, str):
+        raise BridgeError("bad_cli_args", "job-status/job-cancel bắt buộc truyền job_id.")
+    params: dict[str, Any] = {"job_id": job_id}
+    if offset is not None:
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise BridgeError("bad_cli_args", "--offset phải là số nguyên >= 0 (lấy từ next_offset lần đọc trước).")
+        params["offset"] = offset
+    return params
+
+
+def build_doc_read_params(
+    path: str,
+    max_pages: Optional[int] = None,
+    max_chars: Optional[int] = None,
+) -> dict[str, Any]:
+    """Params doc.read: trích văn bản PDF/DOCX phía Agent (mặc định 20 trang, trần 100 trang/200k ký tự)."""
+    if not path or not isinstance(path, str):
+        raise BridgeError("bad_cli_args", "doc-read bắt buộc truyền đường dẫn file .pdf/.docx.")
+    params: dict[str, Any] = {"path": path}
+    if max_pages is not None:
+        if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages <= 0:
+            raise BridgeError("bad_cli_args", "--max-pages phải là số nguyên dương (mặc định 20, trần 100).")
+        params["max_pages"] = min(max_pages, 100)
+    if max_chars is not None:
+        if isinstance(max_chars, bool) or not isinstance(max_chars, int) or max_chars <= 0:
+            raise BridgeError("bad_cli_args", "--max-chars phải là số nguyên dương (trần 200000).")
+        params["max_chars"] = min(max_chars, 200_000)
+    return params
 
 
 def _normalize_element_ref(raw: Optional[str]) -> Optional[str]:
@@ -1363,6 +1610,8 @@ def cmd_connect(args: argparse.Namespace) -> int:
         "opened": False,
         "connected_at": now_s,
         "updated_at": now_s,
+        "scope": info.get("scope") or [],
+        "read_only": bool(info.get("read_only")),
     }
     if args.allow_expired:
         session_data["allow_expired"] = True
@@ -1382,6 +1631,8 @@ def cmd_connect(args: argparse.Namespace) -> int:
             "agent_public_key": info["agent_public_key"],
             "claude_public_key": base64.b64encode(claude_pub).decode("ascii"),
             "session_file": str(sp),
+            "scope": info.get("scope") or [],
+            "read_only": bool(info.get("read_only")),
         },
         pretty=_pretty(args),
     )
@@ -1409,13 +1660,33 @@ def _emit_agent_error(resp: dict[str, Any], pretty: bool = False) -> str:
     code = str(err.get("code") or "agent_error")
     msg = str(err.get("message") or "Agent trả về lỗi.")
     err_payload: dict[str, Any] = {"status": "error", "error": {"code": code, "message": msg}}
+    if resp.get("target"):
+        err_payload["target"] = resp["target"]
+    if resp.get("machine"):
+        err_payload["machine"] = resp["machine"]
     if code in _RENEW_HINTS:
         err_payload["hint"] = _RENEW_HINTS[code]
     _emit_json(err_payload, sys.stderr, pretty=pretty)
     return code
 
 
+ACTION_METHODS = {
+    "window.focus", "ui.invoke", "ui.set_value", "ui.click_element", "ui.act",
+    "input.click", "input.type", "input.paste", "input.hotkey", "input.scroll",
+    "input.sequence", "macro.run", "app.launch",
+}
+
+
+def _with_snapshot_mode(args: argparse.Namespace, method: str, params: dict[str, Any]) -> dict[str, Any]:
+    mode = getattr(args, "snapshot_mode", None)
+    if mode and method in ACTION_METHODS and "snapshot" not in params:
+        params = dict(params)
+        params["snapshot"] = mode
+    return params
+
+
 def _run_remote(args: argparse.Namespace, method: str, params: dict[str, Any], out_file: Optional[str] = None) -> int:
+    params = _with_snapshot_mode(args, method, params)
     resp = send_agent_command(
         method=method,
         params=params,
@@ -1464,6 +1735,10 @@ def cmd_snapshot(args: argparse.Namespace) -> int:
         target=target,
     )
     merged, all_ok = merge_snapshot_results(status_resp, windows_resp, tree_resp)
+    if status_resp.get("target"):
+        merged["target"] = status_resp["target"]
+    if status_resp.get("machine"):
+        merged["machine"] = status_resp["machine"]
     _emit_json(merged, sys.stdout, pretty=_pretty(args))
     if not all_ok:
         for resp in (status_resp, windows_resp, tree_resp):
@@ -1861,6 +2136,8 @@ def run_selftest() -> int:
 
                 r1 = send_agent_command("system.status", {}, home=home)
                 assert r1["status"] == "ok" and r1["result"]["seq_seen"] == 1
+                assert r1["target"] == "default" and r1["machine"] == "TEST-PC", "kết quả phải kèm target/machine"
+                assert r1["result"]["target"] == "default" and r1["result"]["machine"] == "TEST-PC"
                 assert "claude_public_key" in received_envelopes[0] and "session_proof" in received_envelopes[0]
                 expected_proof = compute_session_proof_b64(secret, claude_pub, CROSS_SESSION_ID)
                 assert received_envelopes[0]["session_proof"] == expected_proof
@@ -2186,7 +2463,168 @@ def run_selftest() -> int:
     check("Lưu khóa/phiên quyền 0600 & phân tích tham số CLI", t_storage_permissions_and_cli_parsing)
     check("Proxy Tailscale (HTTPS_PROXY đổi cổng 3130 HTTP CONNECT) & luồng mở phiên", t_proxy_port_3130_and_tunnel)
     check("CLI v1.1.0: paste/act/ocr/tree --detail --compact/capture --force 1024/find mặc định 5/snapshot/--pretty", t_v110_cli_parsing_and_params)
+    def t_v121_snapshot_mode() -> None:
+        parser = build_parser()
+        assert parser.parse_args(["act", "e12", "--snapshot", "diff"]).snapshot_mode == "diff"
+        assert parser.parse_args(["paste", "hello", "--snapshot", "none"]).snapshot_mode == "none"
+        assert parser.parse_args(["sequence", "[]", "--snapshot", "full"]).snapshot_mode == "full"
+        assert parser.parse_args(["macro-run", "m1", "--snapshot", "diff"]).snapshot_mode == "diff"
+        assert parser.parse_args(["act", "e12"]).snapshot_mode is None
+        ns = parser.parse_args(["click", "--x", "1", "--y", "2", "--snapshot", "diff"])
+        assert _with_snapshot_mode(ns, "input.click", {"x": 1}) == {"x": 1, "snapshot": "diff"}
+        assert _with_snapshot_mode(ns, "file.read", {"path": "a"}) == {"path": "a"}
+        assert _with_snapshot_mode(ns, "input.click", {"snapshot": "full"}) == {"snapshot": "full"}
+
     check("CLI v1.2.0: hai máy --name/--target/targets + macro-*/file-patch parse, lưu/đọc phiên 0600", t_v120_targets_macro_file_patch)
+    check("CLI v1.2.1: --snapshot full/diff/none cho lệnh hành động", t_v121_snapshot_mode)
+
+    def t_v130_file_search_and_target() -> None:
+        parser = build_parser()
+        ns = parser.parse_args([
+            "file-search", "C:\\Work", "--pattern", "*.csv", "--content-query", "AME 2001",
+            "--within-days", "7", "--max-results", "50", "--target", "nha",
+        ])
+        assert ns.subcmd == "file-search" and ns.target == "nha" and ns.no_recursive is False
+        assert build_file_search_params(
+            root=ns.root, pattern=ns.pattern, content_query=ns.content_query,
+            within_days=ns.within_days, max_results=ns.max_results,
+        ) == {"root": "C:\\Work", "pattern": "*.csv", "content_query": "AME 2001",
+              "within_days": 7, "max_results": 50}
+        # Trần max_results/max_content_bytes, recursive, lọc ngày
+        assert build_file_search_params(root="C:\\W", max_results=9999)["max_results"] == 500
+        assert build_file_search_params(root="C:\\W", max_content_bytes=99_000_000)["max_content_bytes"] == 5 * 1024 * 1024
+        assert build_file_search_params(root="C:\\W", recursive=False)["recursive"] is False
+        assert build_file_search_params(
+            root="C:\\W", modified_after="2026-12-01", modified_before="2026-12-31",
+        ) == {"root": "C:\\W", "modified_after": "2026-12-01", "modified_before": "2026-12-31"}
+        for bad in (
+            lambda: build_file_search_params(root=""),
+            lambda: build_file_search_params(root="C:\\W", pattern="sub\\*.csv"),
+            lambda: build_file_search_params(root="C:\\W", within_days=0),
+            lambda: build_file_search_params(root="C:\\W", max_results=0),
+            lambda: build_file_search_params(root="C:\\W", content_query="x" * 501),
+        ):
+            try:
+                bad()
+            except BridgeError:
+                pass
+            else:
+                raise AssertionError("build_file_search_params phải từ chối tham số xấu")
+        # annotate_target: chèn target/machine vào phong bì + result, không ghi đè machine của Agent
+        resp = annotate_target(
+            {"status": "ok", "outcome": "need_confirm", "result": {"description": "[Máy: PC-NHA] Xóa?"}},
+            "nha", "PC-NHA",
+        )
+        assert resp["target"] == "nha" and resp["machine"] == "PC-NHA"
+        assert resp["result"]["target"] == "nha" and resp["result"]["machine"] == "PC-NHA"
+        resp2 = annotate_target(
+            {"status": "ok", "result": {"machine": "PC-THAT"}}, "cty", "PC-CU",
+        )
+        assert resp2["machine"] == "PC-THAT" and resp2["result"]["machine"] == "PC-THAT"
+        resp3 = annotate_target({"status": "error", "result": None}, "nha", None)
+        assert resp3["target"] == "nha" and "machine" not in resp3
+
+    check("v1.3.0 file-search parse/builder + annotate target/machine", t_v130_file_search_and_target)
+
+    def t_v130_cluster_b() -> None:
+        parser = build_parser()
+        ns = parser.parse_args(["job-start", "--cwd", "C:\\Work", "--timeout-ms", "600000",
+                                "--target", "nha", "--", "git", "pull"])
+        assert ns.subcmd == "job-start" and ns.target == "nha" and ns.argv == ["--", "git", "pull"]
+        assert build_job_start_params(["git", "pull"], cwd="C:\\Work", timeout_ms=600000) == {
+            "argv": ["git", "pull"], "cwd": "C:\\Work", "timeout_ms": 600000}
+        assert parser.parse_args(["job-status", "job_abc", "--offset", "128"]).offset == 128
+        assert build_job_status_params("job_abc", offset=128) == {"job_id": "job_abc", "offset": 128}
+        assert parser.parse_args(["job-cancel", "job_abc"]).subcmd == "job-cancel"
+        ns_doc = parser.parse_args(["doc-read", "C:\\Work\\bao-cao.pdf", "--max-pages", "50"])
+        assert ns_doc.subcmd == "doc-read" and ns_doc.max_pages == 50
+        assert build_doc_read_params("C:\\a.pdf", max_pages=999, max_chars=999999) == {
+            "path": "C:\\a.pdf", "max_pages": 100, "max_chars": 200000}
+        for bad in (
+            lambda: build_job_start_params([]),
+            lambda: build_job_start_params(["git"], timeout_ms=1_800_001),
+            lambda: build_job_status_params(""),
+            lambda: build_job_status_params("job_x", offset=-1),
+            lambda: build_doc_read_params(""),
+            lambda: build_doc_read_params("C:\\a.pdf", max_pages=0),
+        ):
+            try:
+                bad()
+            except BridgeError:
+                pass
+            else:
+                raise AssertionError("builder cụm B phải từ chối tham số xấu")
+        # Ngân sách chờ popup duyệt CONFIRM (10 phút) chỉ khi chưa kèm confirm_token
+        assert _budget_ms_for("file.delete", {"path": "C:\\a"}) == 45000 + 600000
+        assert _budget_ms_for("file.delete", {"path": "C:\\a", "confirm_token": "ct_x"}) == 45000
+        assert _budget_ms_for("job.start", {"argv": ["git"]}) == 45000 + 600000
+        assert _budget_ms_for("job.status", {"job_id": "job_x"}) == 45000
+        assert _budget_ms_for("doc.read", {"path": "C:\\a.pdf"}) == 75000
+        assert _budget_ms_for("system.status", {}) == 30000
+
+    check("v1.3.0 cụm B: job-start/status/cancel + doc-read parse/builder + ngân sách popup",
+          t_v130_cluster_b)
+
+    def t_v130_cluster_c() -> None:
+        parser = build_parser()
+        # capture --monitor/--crop
+        ns = parser.parse_args(["capture", "--monitor", "1", "--crop", "0,0,800,600"])
+        assert ns.monitor_index == 1 and ns.crop == "0,0,800,600"
+        assert build_capture_params(monitor_index=1, crop="0,0,800,600") == {
+            "max_width": 1024, "monitor_index": 1,
+            "crop_rect": {"x": 0, "y": 0, "w": 800, "h": 600}}
+        assert build_capture_params(crop={"x": 10, "y": 20, "w": 300, "h": 200})["crop_rect"] == {
+            "x": 10, "y": 20, "w": 300, "h": 200}
+        assert build_capture_params() == {"max_width": 1024}
+        # macro-export/import parse + builder
+        ns_me = parser.parse_args(["macro-export", "m1", "m2", "--out", "macros.json"])
+        assert ns_me.names == ["m1", "m2"] and ns_me.out == "macros.json"
+        assert build_macro_export_params() == {}
+        assert build_macro_export_params(["m1"]) == {"names": ["m1"]}
+        ns_mi = parser.parse_args(["macro-import", "--file", "macros.json", "--mode", "rename"])
+        assert ns_mi.mode == "rename" and ns_mi.preview is False and ns_mi.yes is False
+        macros = [{"name": "m1", "description": "Mô tả", "steps": [{"action": "wait", "ms": 1}]}]
+        assert build_macro_import_params(macros) == {"macros": macros, "mode": "skip"}
+        assert build_macro_import_params(macros, mode="overwrite", preview=True) == {
+            "macros": macros, "mode": "overwrite", "preview": True}
+        with tempfile.TemporaryDirectory(prefix="muse-macro-import-") as td:
+            f = Path(td) / "macros.json"
+            f.write_text(json.dumps({"version": 1, "macros": macros}), encoding="utf-8")
+            assert parse_macro_import_file(str(f)) == macros
+            bad = Path(td) / "bad.json"
+            bad.write_text(json.dumps({"macros": [{"name": "m1", "steps": []}]}), encoding="utf-8")
+            try:
+                parse_macro_import_file(str(bad))
+            except BridgeError:
+                pass
+            else:
+                raise AssertionError("file nhập macro steps rỗng phải bị từ chối")
+        # Mã phiên mang scope/read-only; mã cũ không có -> toàn quyền
+        info = decode_session_code(CROSS_SESSION_CODE)
+        assert info["scope"] == [] and info["read_only"] is False
+        scoped = dict(info)
+        scoped["scope"] = ["C:\\Work"]
+        scoped["read_only"] = True
+        decoded = decode_session_code(encode_session_code(scoped))
+        assert decoded["scope"] == ["C:\\Work"] and decoded["read_only"] is True
+        for bad in (
+            lambda: build_capture_params(hwnd="99", monitor_index=1),
+            lambda: build_capture_params(monitor_index=-1),
+            lambda: build_capture_params(crop="0,0,0,600"),
+            lambda: build_capture_params(crop="1,2,3"),
+            lambda: build_macro_import_params(macros, mode="ghi-de"),
+            lambda: build_macro_import_params([]),
+            lambda: parse_macro_import_file("/khong/co/macros.json"),
+        ):
+            try:
+                bad()
+            except BridgeError:
+                pass
+            else:
+                raise AssertionError("builder cụm C phải từ chối tham số xấu")
+
+    check("v1.3.0 cụm C: capture --monitor/--crop + macro-export/import + mã phiên scope/read-only",
+          t_v130_cluster_c)
     print(f"=== Tổng kết: {passed} PASS, {failed} FAIL ===")
     return 0 if failed == 0 else 1
 
@@ -2231,6 +2669,15 @@ def _add_transport_opts(p: argparse.ArgumentParser, is_root: bool = False) -> No
     )
     _add_target_opt(p, is_root=is_root)
     _add_pretty_opt(p, is_root=is_root)
+
+
+def _add_snapshot_opt(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
+        "--snapshot",
+        dest="snapshot_mode",
+        choices=["full", "diff", "none"],
+        help="Snapshot kèm kết quả: full=đủ 60 dòng, diff=chỉ dòng thay đổi, none=không kèm (mặc định tự động)",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2318,6 +2765,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Luôn trả ảnh kể cả khi màn hình không đổi (bỏ qua tile-diff unchanged phía Agent)",
     )
+    p_cap.add_argument("--monitor", type=int, dest="monitor_index",
+                       help="Chụp màn hình theo index trong status.monitors (mặc định màn hình chính)")
+    p_cap.add_argument("--crop", help="Cắt vùng x,y,w,h pixel vật lý trên màn hình được chọn, vd: --crop 0,0,800,600")
     p_cap.add_argument("--out", help="Lưu ảnh JPEG ra file; stdout chỉ in metadata")
     _add_transport_opts(p_cap)
 
@@ -2325,12 +2775,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_foc = sub.add_parser("focus", help="Đưa cửa sổ lên foreground (window.focus)")
     p_foc.add_argument("hwnd", help="Mã cửa sổ hwnd")
     _add_transport_opts(p_foc)
+    _add_snapshot_opt(p_foc)
 
     # invoke <element_id> [--confirm-token T]
     p_inv = sub.add_parser("invoke", help="Bấm/kích hoạt phần tử theo mã snapshot ui.tree/ui.find/capture (ui.invoke)")
     p_inv.add_argument("element_id", help="Mã phần tử (vd: e1)")
     p_inv.add_argument("--confirm-token", help="Token xác nhận từ người dùng nếu nút thuộc nhóm tiền/xóa")
     _add_transport_opts(p_inv)
+    _add_snapshot_opt(p_inv)
 
     # set-value <element_id> <value> [--confirm-token T]
     p_sv = sub.add_parser("set-value", help="Điền giá trị vào phần tử UI (ui.set_value)")
@@ -2338,6 +2790,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sv.add_argument("value", help="Giá trị cần điền")
     p_sv.add_argument("--confirm-token", help="Token xác nhận nếu phần tử thuộc nhóm cần xác nhận")
     _add_transport_opts(p_sv)
+    _add_snapshot_opt(p_sv)
 
     # click-element <element_id> [--button left|right|middle] [--double] [--confirm-token T]
     p_cel = sub.add_parser("click-element", help="Click chuột vào tâm phần tử theo mã snapshot (ui.click_element)")
@@ -2346,6 +2799,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cel.add_argument("--double", action="store_true", help="Click đúp")
     p_cel.add_argument("--confirm-token", help="Token xác nhận nếu tên phần tử thuộc nhóm tiền/xóa")
     _add_transport_opts(p_cel)
+    _add_snapshot_opt(p_cel)
 
     # act [element_id] [--op click|invoke|set-value] [--value V] [--mark N] [--capture-id ID] [--confirm-token T]
     p_act = sub.add_parser(
@@ -2363,6 +2817,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_act.add_argument("--capture-id", help="Mã capture_id của ảnh chứa mark")
     p_act.add_argument("--confirm-token", help="Token xác nhận nếu tên phần tử thuộc nhóm tiền/xóa")
     _add_transport_opts(p_act)
+    _add_snapshot_opt(p_act)
 
     # click --x --y [--capture-id ID | --hwnd H] [--button right] [--double]
     p_clk = sub.add_parser("click", help="Click chuột theo tọa độ ảnh chụp hoặc cửa sổ (input.click)")
@@ -2374,24 +2829,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_clk.add_argument("--button", choices=["left", "right", "middle"], help="Nút chuột (mặc định: left)")
     p_clk.add_argument("--double", action="store_true", help="Click đúp")
     _add_transport_opts(p_clk)
+    _add_snapshot_opt(p_clk)
 
     # type <text> [--confirm-token T]
     p_typ = sub.add_parser("type", help="Gõ văn bản Unicode trực tiếp (input.type)")
     p_typ.add_argument("text", help="Chuỗi văn bản cần gõ")
     p_typ.add_argument("--confirm-token", help="Token xác nhận (khi gõ xuống dòng vào terminal)")
     _add_transport_opts(p_typ)
+    _add_snapshot_opt(p_typ)
 
     # paste <text> [--confirm-token T]
     p_paste = sub.add_parser("paste", help="Dán văn bản qua clipboard + Ctrl+V, nhanh hơn type với chuỗi dài (input.paste)")
     p_paste.add_argument("text", help="Chuỗi văn bản cần dán")
     p_paste.add_argument("--confirm-token", help="Token xác nhận (khi dán xuống dòng vào terminal)")
     _add_transport_opts(p_paste)
+    _add_snapshot_opt(p_paste)
 
     # hotkey <ctrl+s> [--confirm-token T]
     p_hk = sub.add_parser("hotkey", help="Gửi tổ hợp phím tắt (input.hotkey), vd: ctrl+s")
     p_hk.add_argument("keys", nargs="+", help="Tổ hợp phím (vd: ctrl+s hoặc ctrl s)")
     p_hk.add_argument("--confirm-token", help="Token xác nhận (vd: alt+f4)")
     _add_transport_opts(p_hk)
+    _add_snapshot_opt(p_hk)
 
     # scroll <delta> [--x X] [--y Y]
     p_scr = sub.add_parser("scroll", help="Cuộn chuột tại điểm hoặc giữa cửa sổ đang active (input.scroll)")
@@ -2399,6 +2858,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_scr.add_argument("--x", help="Tọa độ X (tùy chọn)")
     p_scr.add_argument("--y", help="Tọa độ Y (tùy chọn)")
     _add_transport_opts(p_scr)
+    _add_snapshot_opt(p_scr)
 
     # sequence <json_or_file> [--file F] [--confirm-token T]
     p_seq = sub.add_parser("sequence", help="Chạy chuỗi thao tác gộp tối đa 20 bước (input.sequence)")
@@ -2406,10 +2866,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_seq.add_argument("--file", dest="file_opt", help="Đọc danh sách bước từ file JSON")
     p_seq.add_argument("--confirm-token", help="Token xác nhận cho toàn bộ chuỗi thao tác")
     _add_transport_opts(p_seq)
+    _add_snapshot_opt(p_seq)
 
     # launch [--pretty] <app> [args...] (cờ của Bridge phải đứng trước <app>; sau <app> là tham số của ứng dụng)
     p_lch = sub.add_parser("launch", help="Mở ứng dụng hoặc URL (app.launch)")
     _add_transport_opts(p_lch)
+    _add_snapshot_opt(p_lch)
     p_lch.add_argument("app", help="Tên hoặc đường dẫn ứng dụng / URL")
     p_lch.add_argument("args", nargs=argparse.REMAINDER, help="Tham số truyền cho ứng dụng")
 
@@ -2466,6 +2928,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_fp.add_argument("--confirm-token", help="Token xác nhận nếu Agent yêu cầu")
     _add_transport_opts(p_fp)
 
+    # file-search <root> [--pattern *.csv] [--content-query X] [--within-days N] ...
+    p_fs = sub.add_parser(
+        "file-search",
+        help="Tìm file theo mẫu tên/ngày sửa/nội dung text-CSV dưới thư mục gốc (file.search)",
+    )
+    p_fs.add_argument("root", help="Thư mục gốc tìm kiếm (bắt buộc)")
+    p_fs.add_argument("--pattern", help="Mẫu glob trên tên file, vd *.csv hoặc bao-cao-*.xlsx (mặc định *)")
+    p_fs.add_argument("--content-query", help="Chuỗi cần tìm trong nội dung file text/CSV (không phân biệt hoa thường)")
+    p_fs.add_argument("--modified-after", help="Chỉ file sửa từ ngày/giờ ISO-8601 này (vd 2026-12-01)")
+    p_fs.add_argument("--modified-before", help="Chỉ file sửa tới ngày/giờ ISO-8601 này")
+    p_fs.add_argument("--within-days", type=int, help="Chỉ file sửa trong N ngày gần nhất")
+    p_fs.add_argument("--max-results", type=int, help="Số kết quả tối đa (mặc định 100, trần 500)")
+    p_fs.add_argument("--max-content-bytes", type=int, help="File lớn hơn mức này không quét nội dung (mặc định 1048576)")
+    p_fs.add_argument("--no-recursive", action="store_true", help="Chỉ tìm ngay trong thư mục gốc, không vào thư mục con")
+    _add_transport_opts(p_fs)
+
+    # doc-read <path> [--max-pages N] [--max-chars N]
+    p_doc = sub.add_parser(
+        "doc-read",
+        help="Trích văn bản PDF/DOCX phía Agent (doc.read; mặc định 20 trang, trần 100 trang/200k ký tự)",
+    )
+    p_doc.add_argument("path", help="Đường dẫn file .pdf hoặc .docx trên máy Windows")
+    p_doc.add_argument("--max-pages", type=int, help="Số trang PDF tối đa (mặc định 20, trần 100)")
+    p_doc.add_argument("--max-chars", type=int, help="Số ký tự tối đa trả về (mặc định/trần 200000)")
+    _add_transport_opts(p_doc)
+
     # macro-save <tên> --file steps.json [--description ...] / macro-list / macro-run / macro-delete
     p_ms = sub.add_parser("macro-save", help="Lưu macro có tên phía Agent từ file steps JSON (macro.save)")
     p_ms.add_argument("name", help="Tên macro")
@@ -2481,11 +2969,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_mr.add_argument("name", help="Tên macro")
     p_mr.add_argument("--confirm-token", help="Token xác nhận cho macro thuộc nhóm cần duyệt")
     _add_transport_opts(p_mr)
+    _add_snapshot_opt(p_mr)
 
     p_md = sub.add_parser("macro-delete", help="Xóa macro đã lưu phía Agent (macro.delete)")
     p_md.add_argument("name", help="Tên macro")
     p_md.add_argument("--confirm-token", help="Token xác nhận nếu Agent yêu cầu")
     _add_transport_opts(p_md)
+
+    p_me = sub.add_parser("macro-export", help="Xuất macro phía Agent thành JSON (macro.export); không tên = tất cả")
+    p_me.add_argument("names", nargs="*", help="Tên macro cần xuất (để trống = tất cả)")
+    p_me.add_argument("--out", help="Ghi JSON export ra file này; stdout chỉ in tóm tắt")
+    _add_transport_opts(p_me)
+
+    p_mi = sub.add_parser(
+        "macro-import",
+        help="Nhập macro từ file export (macro.import): xem trước trước, --yes mới ghi thật",
+    )
+    p_mi.add_argument("--file", dest="file_opt", required=True, help="File JSON từ macro-export")
+    p_mi.add_argument("--mode", choices=list(MACRO_IMPORT_MODES), default="skip",
+                      help="Trùng tên: skip (mặc định) | overwrite (cần xác nhận) | rename")
+    p_mi.add_argument("--preview", action="store_true", help="Chỉ xem trước danh sách + trùng tên, không ghi")
+    p_mi.add_argument("--yes", action="store_true",
+                      help="Đã xem preview và xác nhận nhập thật (thiếu --yes chỉ in preview)")
+    p_mi.add_argument("--confirm-token", help="Token xác nhận khi mode=overwrite ghi đè macro đã có")
+    _add_transport_opts(p_mi)
 
     # shell [--cwd DIR] [--timeout-ms N] [--confirm-token T] -- <argv...>
     p_sh = sub.add_parser("shell", help="Chạy lệnh trực tiếp bằng mảng argv, không qua cmd /c (shell.exec)")
@@ -2494,6 +3001,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_sh.add_argument("--confirm-token", help="Token xác nhận cho lệnh thuộc nhóm cần duyệt")
     _add_transport_opts(p_sh)
     p_sh.add_argument("argv", nargs=argparse.REMAINDER, help="Đặt sau '--': chương trình và các tham số")
+
+    # job-start [--cwd DIR] [--timeout-ms N] [--confirm-token T] -- <argv...>
+    p_js = sub.add_parser(
+        "job-start",
+        help="Chạy lệnh dài ở nền, trả job_id ngay (job.start; tối đa 4 job, 30 phút/job)",
+    )
+    p_js.add_argument("--cwd", help="Thư mục làm việc")
+    p_js.add_argument("--timeout-ms", type=int, help="Thời gian chạy tối đa của job (<= 1800000 ms = 30 phút)")
+    p_js.add_argument("--confirm-token", help="Token xác nhận cho lệnh thuộc nhóm cần duyệt")
+    _add_transport_opts(p_js)
+    p_js.add_argument("argv", nargs=argparse.REMAINDER, help="Đặt sau '--': chương trình và các tham số")
+
+    # job-status <job_id> [--offset N]
+    p_jst = sub.add_parser("job-status", help="Trạng thái + log theo đoạn của job nền (job.status)")
+    p_jst.add_argument("job_id", help="job_id nhận từ job-start")
+    p_jst.add_argument("--offset", type=int, help="Đọc log từ offset này (lấy next_offset của lần đọc trước)")
+    _add_transport_opts(p_jst)
+
+    # job-cancel <job_id>
+    p_jc = sub.add_parser("job-cancel", help="Hủy job nền, giết cả cây tiến trình (job.cancel)")
+    p_jc.add_argument("job_id", help="job_id nhận từ job-start")
+    _add_transport_opts(p_jc)
 
     # clipboard-read [--confirm-token T]
     p_cr = sub.add_parser("clipboard-read", help="Đọc clipboard — cần xác nhận (clipboard.read)")
@@ -2552,7 +3081,10 @@ def dispatch(argv: list[str]) -> int:
     if cmd == "ocr":
         return _run_remote(args, "ui.ocr", build_ocr_params(args.hwnd, args.compact))
     if cmd == "capture":
-        prms = build_capture_params(args.hwnd, args.max_width, args.elements, args.force)
+        prms = build_capture_params(
+            args.hwnd, args.max_width, args.elements, args.force,
+            monitor_index=getattr(args, "monitor_index", None), crop=getattr(args, "crop", None),
+        )
         return _run_remote(args, "screen.capture", prms, out_file=args.out)
     if cmd == "focus":
         return _run_remote(args, "window.focus", {"hwnd": _parse_int_auto(args.hwnd, "hwnd")})
@@ -2665,6 +3197,22 @@ def dispatch(argv: list[str]) -> int:
             confirm_token=args.confirm_token,
         )
         return _run_remote(args, "file.patch", prms)
+    if cmd == "file-search":
+        prms = build_file_search_params(
+            root=args.root,
+            pattern=args.pattern,
+            content_query=args.content_query,
+            modified_after=args.modified_after,
+            modified_before=args.modified_before,
+            within_days=args.within_days,
+            max_results=args.max_results,
+            max_content_bytes=args.max_content_bytes,
+            recursive=False if args.no_recursive else None,
+        )
+        return _run_remote(args, "file.search", prms)
+    if cmd == "doc-read":
+        prms = build_doc_read_params(args.path, max_pages=args.max_pages, max_chars=args.max_chars)
+        return _run_remote(args, "doc.read", prms)
     if cmd == "macro-save":
         steps, file_description = parse_macro_steps_file(args.file_opt)
         description = args.description if args.description is not None else file_description
@@ -2676,6 +3224,50 @@ def dispatch(argv: list[str]) -> int:
         return _run_remote(args, "macro.run", build_macro_name_params(args.name, args.confirm_token))
     if cmd == "macro-delete":
         return _run_remote(args, "macro.delete", build_macro_name_params(args.name, args.confirm_token))
+    if cmd == "macro-export":
+        prms = build_macro_export_params(list(args.names or []))
+        if not args.out:
+            return _run_remote(args, "macro.export", prms)
+        resp = send_agent_command(
+            method="macro.export", params=prms,
+            explicit_proxy=getattr(args, "proxy", None),
+            direct=getattr(args, "direct", False),
+            target=getattr(args, "target", None),
+        )
+        if resp.get("status") != "ok":
+            _emit_json(resp, sys.stdout, pretty=_pretty(args))
+            _emit_agent_error(resp, pretty=_pretty(args))
+            return 1
+        result = resp.get("result") if isinstance(resp.get("result"), dict) else {}
+        export_data = result.get("export")
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(
+            json.dumps(export_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        _emit_json(
+            {"status": "ok", "outcome": resp.get("outcome"), "target": resp.get("target"),
+             "machine": resp.get("machine"),
+             "result": {"saved_to": str(out_path), "count": result.get("count"),
+                        "names": result.get("names")}},
+            sys.stdout, pretty=_pretty(args),
+        )
+        return 0
+    if cmd == "macro-import":
+        macros = parse_macro_import_file(args.file_opt)
+        # Chưa --yes (hoặc --preview): chỉ xem trước, tuyệt đối không ghi.
+        preview_only = bool(args.preview) or not args.yes
+        prms = build_macro_import_params(
+            macros, mode=args.mode, preview=preview_only, confirm_token=args.confirm_token)
+        rc = _run_remote(args, "macro.import", prms)
+        if rc == 0 and preview_only and not args.preview:
+            _emit_json(
+                {"status": "preview_only",
+                 "hint": "Đây mới là xem trước (chưa ghi macro nào). Kiểm tra danh sách/trùng tên ở trên, "
+                         "rồi chạy lại kèm --yes để nhập thật"
+                         + (" (mode=overwrite còn cần xác nhận của người dùng)." if args.mode == "overwrite" else ".")},
+                sys.stderr, pretty=_pretty(args),
+            )
+        return rc
     if cmd == "shell":
         sh_argv = list(args.argv or [])
         if sh_argv and sh_argv[0] == "--":
@@ -2690,6 +3282,18 @@ def dispatch(argv: list[str]) -> int:
                 raise BridgeError("bad_cli_args", "--timeout-ms phải nằm trong khoảng 1..120000.")
             prms["timeout_ms"] = args.timeout_ms
         return _run_remote(args, "shell.exec", _with_confirm(prms, args.confirm_token))
+    if cmd == "job-start":
+        job_argv = list(args.argv or [])
+        if job_argv and job_argv[0] == "--":
+            job_argv = job_argv[1:]
+        prms = build_job_start_params(
+            job_argv, cwd=args.cwd, timeout_ms=args.timeout_ms, confirm_token=args.confirm_token,
+        )
+        return _run_remote(args, "job.start", prms)
+    if cmd == "job-status":
+        return _run_remote(args, "job.status", build_job_status_params(args.job_id, offset=args.offset))
+    if cmd == "job-cancel":
+        return _run_remote(args, "job.cancel", build_job_status_params(args.job_id))
     if cmd == "clipboard-read":
         return _run_remote(args, "clipboard.read", _with_confirm({}, args.confirm_token))
     if cmd == "clipboard-write":

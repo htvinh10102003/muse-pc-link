@@ -30,7 +30,8 @@ public sealed record ExecContext(
     string SourceIp,
     bool SessionActive,
     bool ConfirmedByUser,
-    ConfirmTokenStore? ConfirmStore = null);
+    ConfirmTokenStore? ConfirmStore = null,
+    SessionRestrictions? Restrictions = null);
 
 public interface ICommandExecutor
 {
@@ -60,6 +61,8 @@ public sealed class AgentConfig
     public int IdleTimeoutMinutes { get; set; } = 60;
     public bool Autostart { get; set; } = true;
     public bool HotkeyEnabled { get; set; } = true;
+    /// <summary>Giữ máy thức (không sleep) trong lúc phiên Armed. Mặc định bật; tắt được trong app.</summary>
+    public bool KeepAwake { get; set; } = true;
     public bool OnboardingDone { get; set; }
 
     public static AgentConfig Load(string path)
@@ -74,6 +77,7 @@ public sealed class AgentConfig
             if (P.Long(o, "idle_timeout_minutes") is long idle && idle is >= 1 and <= 24 * 60) c.IdleTimeoutMinutes = (int)idle;
             if (P.Bool(o, "autostart") is bool a) c.Autostart = a;
             if (P.Bool(o, "hotkey_enabled") is bool h) c.HotkeyEnabled = h;
+            if (P.Bool(o, "keep_awake") is bool ka) c.KeepAwake = ka;
             if (P.Bool(o, "onboarding_done") is bool d) c.OnboardingDone = d;
             return c;
         }
@@ -89,6 +93,7 @@ public sealed class AgentConfig
         ["idle_timeout_minutes"] = IdleTimeoutMinutes,
         ["autostart"] = Autostart,
         ["hotkey_enabled"] = HotkeyEnabled,
+        ["keep_awake"] = KeepAwake,
         ["onboarding_done"] = OnboardingDone,
     };
 
@@ -120,12 +125,19 @@ public sealed class CommandProcessor
     private readonly LockoutTracker _lockout;
     private readonly object _execLock = new();
     private CancellationTokenSource? _inflight;
+    private readonly IConfirmPrompter? _confirmPrompter;
+    // Một popup duyệt tại một thời điểm: lệnh CONFIRM thứ hai trong lúc popup đang chờ
+    // nhận lỗi confirm_busy rõ ràng (không xếp hàng âm thầm, không hiện hai popup).
+    private readonly SemaphoreSlim _confirmGate = new(1, 1);
+    private CancellationTokenSource? _confirmWait;
 
     public event Action<string>? Notice; // thông báo cho UI (vd bị khóa nguồn)
 
     public CommandProcessor(SessionManager sessions, AgentIdentity identity, PolicyEngine policy, ICommandExecutor executor,
-        AuditLogger audit, IClock clock, ConfirmTokenStore? confirms = null, DedupeCache? cache = null, LockoutTracker? lockout = null)
+        AuditLogger audit, IClock clock, ConfirmTokenStore? confirms = null, DedupeCache? cache = null, LockoutTracker? lockout = null,
+        IConfirmPrompter? confirmPrompter = null)
     {
+        _confirmPrompter = confirmPrompter;
         _sessions = sessions;
         _identity = identity;
         _policy = policy;
@@ -148,6 +160,8 @@ public sealed class CommandProcessor
     public void CancelInFlight()
     {
         try { Volatile.Read(ref _inflight)?.Cancel(); } catch { }
+        // Phiên kết thúc/khóa máy/dừng khẩn cấp cũng đóng popup duyệt đang chờ.
+        try { Volatile.Read(ref _confirmWait)?.Cancel(); } catch { }
     }
 
     // ---------- Kết quả ----------
@@ -279,6 +293,9 @@ public sealed class CommandProcessor
                     {
                         ["session"] = sessionId, ["src"] = sourceIp,
                         ["claude_key_fp"] = Hashing.Sha256Hex(cpk).Substring(0, 16),
+                        ["scope"] = new JsonArray((_sessions.Active?.Restrictions.ScopeFolders
+                            ?? Array.Empty<string>()).Select(f => (JsonNode)JsonValue.Create(f)).ToArray()),
+                        ["read_only"] = _sessions.Active?.Restrictions.ReadOnly ?? false,
                     });
                     break;
                 case OpenResult.Locked:
@@ -309,8 +326,11 @@ public sealed class CommandProcessor
             return Finish(id, pinnedKey, Error(id, "paused", "Người dùng đang thao tác chuột/phím; Agent tạm dừng. Thử lại sau vài giây."));
 
         // ---- Phân quyền ----
+        // Giới hạn phiên (scope/chỉ đọc) lấy từ phiên đang chạy; system.status luôn đọc được
+        // để AI biết mình đang bị giới hạn thế nào (kết quả kèm scope/read_only).
+        var restrictions = _sessions.Active?.Restrictions;
         PolicyDecision decision;
-        try { decision = method == "system.status" ? PolicyDecision.Allow() : _policy.Evaluate(method, prms); }
+        try { decision = method == "system.status" ? PolicyDecision.Allow() : _policy.Evaluate(method, prms, restrictions); }
         catch (Exception ex) { decision = PolicyDecision.Deny("policy_denied", "Không kiểm tra được quyền (từ chối an toàn): " + ex.Message); }
 
         var safeParams = AuditSanitizer.SanitizeParams(method, prms);
@@ -337,6 +357,79 @@ public sealed class CommandProcessor
             string? token = P.Str(prms, "confirm_token");
             if (string.IsNullOrEmpty(token))
             {
+                // Popup duyệt trên Windows (người dùng đang trước máy): duyệt tại popup thì lệnh
+                // chạy luôn trong cùng vòng gọi này, không cần confirm_token vòng chat.
+                // Popup không hiện được (máy khóa/không desktop/người dùng vắng mặt) -> rơi về
+                // need_confirm + confirm_token như cũ. Từ chối/hết giờ -> hủy, lỗi rõ.
+                // Lưu ý đồng thời: chờ popup KHÔNG giữ _execLock nên lệnh khác (kể cả
+                // system.status/job.status) vẫn chạy; chỉ một popup tại một thời điểm.
+                if (_confirmPrompter is not null)
+                {
+                    if (!_confirmGate.Wait(0))
+                    {
+                        TryAudit("confirm_busy", new JsonObject { ["id"] = id, ["method"] = method, ["params"] = safeParams.DeepClone(), ["description"] = decision.DescriptionVi, ["session"] = sessionId });
+                        return Finish(id, pinnedKey, Error(id, "confirm_busy",
+                            "Đang có một yêu cầu duyệt khác chờ trên màn hình máy " + Environment.MachineName +
+                            "; lệnh này chưa chạy. Chờ yêu cầu kia được duyệt/từ chối/hết hạn rồi gửi lại."));
+                    }
+                    try
+                    {
+                        var expiresAt = _clock.UtcNow + _confirms.Lifetime;
+                        ConfirmPromptOutcome promptOutcome;
+                        using var confirmCts = new CancellationTokenSource();
+                        Volatile.Write(ref _confirmWait, confirmCts);
+                        try
+                        {
+                            promptOutcome = _confirmPrompter.Prompt(
+                                new ConfirmPromptRequest(method, decision.DescriptionVi ?? decision.Reason,
+                                    Environment.MachineName, expiresAt),
+                                confirmCts.Token);
+                        }
+                        catch
+                        {
+                            promptOutcome = ConfirmPromptOutcome.Unavailable;
+                        }
+                        finally
+                        {
+                            Volatile.Write(ref _confirmWait, null);
+                        }
+
+                        switch (promptOutcome)
+                        {
+                            case ConfirmPromptOutcome.Approved:
+                                // Phiên có thể đã kết thúc/khóa máy trong lúc chờ popup (kể cả
+                                // bấm Duyệt cùng lúc dừng khẩn cấp): kiểm lại trước khi chạy.
+                                // Không kiểm lại paused/deadline: bấm Duyệt là thao tác vật lý
+                                // (sẽ tự gây paused) và thời gian chờ duyệt nằm trong vòng gọi.
+                                if (_sessions.Active?.Id != sessionId || _sessions.IsLocked)
+                                {
+                                    TryAudit("deny", new JsonObject { ["id"] = id, ["method"] = method, ["params"] = safeParams.DeepClone(), ["reason"] = "Phiên đã kết thúc/khóa máy trong lúc chờ duyệt popup", ["session"] = sessionId });
+                                    return Finish(id, pinnedKey, Error(id, "session_ended",
+                                        "Phiên đã kết thúc hoặc máy đã khóa trong lúc chờ duyệt; lệnh chưa chạy."));
+                                }
+                                TryAudit("confirm_popup_approved", new JsonObject { ["id"] = id, ["method"] = method, ["params"] = safeParams.DeepClone(), ["description"] = decision.DescriptionVi, ["session"] = sessionId });
+                                confirmedByUser = true;
+                                break;
+                            case ConfirmPromptOutcome.Denied:
+                                TryAudit("confirm_popup_denied", new JsonObject { ["id"] = id, ["method"] = method, ["params"] = safeParams.DeepClone(), ["description"] = decision.DescriptionVi, ["session"] = sessionId });
+                                return Finish(id, pinnedKey, Error(id, "confirm_denied",
+                                    "Người dùng đã từ chối yêu cầu này trên máy " + Environment.MachineName + "; lệnh chưa chạy."));
+                            case ConfirmPromptOutcome.TimedOut:
+                                TryAudit("confirm_popup_timeout", new JsonObject { ["id"] = id, ["method"] = method, ["params"] = safeParams.DeepClone(), ["description"] = decision.DescriptionVi, ["session"] = sessionId });
+                                return Finish(id, pinnedKey, Error(id, "confirm_timeout",
+                                    "Hết hạn duyệt trên máy " + Environment.MachineName + " mà không có phản hồi; lệnh chưa chạy. Gửi lại nếu vẫn cần."));
+                            default: // Unavailable -> đường confirm_token cũ ở dưới
+                                TryAudit("confirm_popup_unavailable", new JsonObject { ["id"] = id, ["method"] = method, ["session"] = sessionId });
+                                break;
+                        }
+                    }
+                    finally
+                    {
+                        _confirmGate.Release();
+                    }
+                    if (confirmedByUser)
+                        goto ExecuteCommand;
+                }
                 var issued = _confirms.Issue(method, _policy.GetConfirmFingerprintParams(method, prms));
                 TryAudit("need_confirm", new JsonObject { ["id"] = id, ["method"] = method, ["params"] = safeParams, ["description"] = decision.DescriptionVi, ["session"] = sessionId });
                 var res = new JsonObject
@@ -344,6 +437,8 @@ public sealed class CommandProcessor
                     ["description"] = decision.DescriptionVi,
                     ["confirm_token"] = issued.Token,
                     ["expires_at"] = issued.ExpiresAt.ToUnixTimeSeconds(),
+                    ["machine"] = Environment.MachineName,
+                    ["target_machine"] = Environment.MachineName,
                 };
                 return Finish(id, pinnedKey, BuildResponse(id, "ok", "need_confirm", res, null, null));
             }
@@ -362,6 +457,7 @@ public sealed class CommandProcessor
             confirmedByUser = true;
         }
 
+        ExecuteCommand:
         // ---- Ghi nhật ký TRƯỚC khi chạy ----
         try
         {
@@ -380,7 +476,7 @@ public sealed class CommandProcessor
         // ---- Thực thi với watchdog ----
         var execParams = (JsonObject)prms.DeepClone();
         execParams.Remove("confirm_token");
-        var ctx = new ExecContext(sessionId, sourceIp, sessionActive, confirmedByUser, _confirms);
+        var ctx = new ExecContext(sessionId, sourceIp, sessionActive, confirmedByUser, _confirms, restrictions);
         var sw = Stopwatch.StartNew();
         ExecResult outcome;
         lock (_execLock)
