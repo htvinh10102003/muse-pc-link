@@ -1576,6 +1576,12 @@ def run_selftest() -> int:
                 return
             raise AssertionError(f"Phải ném BridgeError/SystemExit: {label}")
 
+        # file-read --offset/--length (v1.1.1 đọc theo đoạn)
+        ns_fr = parser.parse_args(["file-read", "C:\\data\\big.log", "--offset", "1048576", "--length", "65536"])
+        assert ns_fr.offset == 1048576 and ns_fr.length == 65536
+        ns_fr0 = parser.parse_args(["file-read", "C:\\data\\small.txt"])
+        assert ns_fr0.offset is None and ns_fr0.length is None
+
         # paste <text> [--confirm-token]
         ns_paste = parser.parse_args(["paste", "Xin chào dài", "--confirm-token", "ct_p"])
         assert build_paste_params(ns_paste.text, ns_paste.confirm_token) == {
@@ -1904,9 +1910,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_fl.add_argument("path", help="Đường dẫn thư mục")
     _add_transport_opts(p_fl)
 
-    # file-read <path>
-    p_fr = sub.add_parser("file-read", help="Đọc nội dung file (file.read)")
+    # file-read <path> [--offset N] [--length N] (đọc theo đoạn, tối đa 1 MB/đoạn)
+    p_fr = sub.add_parser("file-read", help="Đọc nội dung file, đọc theo đoạn nếu file lớn (file.read)")
     p_fr.add_argument("path", help="Đường dẫn file")
+    p_fr.add_argument("--offset", type=int, help="Vị trí byte bắt đầu đọc (mặc định 0)")
+    p_fr.add_argument("--length", type=int, help="Số byte tối đa của đoạn (mặc định/tối đa 1048576)")
     _add_transport_opts(p_fr)
 
     # file-write <path> (--content TEXT | --content-file F) [--encoding ENC] [--confirm-token T]
@@ -2074,7 +2082,12 @@ def dispatch(argv: list[str]) -> int:
     if cmd == "file-list":
         return _run_remote(args, "file.list", {"path": args.path})
     if cmd == "file-read":
-        return _run_remote(args, "file.read", {"path": args.path})
+        prms_fr: dict[str, Any] = {"path": args.path}
+        if getattr(args, "offset", None) is not None:
+            prms_fr["offset"] = args.offset
+        if getattr(args, "length", None) is not None:
+            prms_fr["length"] = args.length
+        return _run_remote(args, "file.read", prms_fr)
     if cmd == "file-write":
         if args.content_file is not None:
             cf = Path(args.content_file)

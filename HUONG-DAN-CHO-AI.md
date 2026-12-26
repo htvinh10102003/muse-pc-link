@@ -138,7 +138,7 @@ Mọi lệnh điều khiển đều nhận `--confirm-token <TOKEN>` khi chạy 
 | Lệnh CLI | Method | Quyền | Mô tả |
 | :--- | :--- | :--- | :--- |
 | `file-list "<path>"` | `file.list` | ALLOW | Liệt kê ≤1000 mục |
-| `file-read "<path>"` | `file.read` | ALLOW | Đọc ≤1 MB (text `utf-8`/`utf-16le`, nhị phân `base64`) |
+| `file-read "<path>" [--offset N] [--length N]` | `file.read` | ALLOW | Đọc tối đa 1 MB/đoạn (text `utf-8`/`utf-16le`, nhị phân `base64`); file lớn đọc theo đoạn bằng `offset`/`next_offset` (xem mục file lớn bên dưới) |
 | `file-write "<path>" (--content "..." \| --content-file F) [--encoding utf-8\|base64]` | `file.write` | ALLOW/**CONFIRM** | File mới ALLOW; ghi đè → CONFIRM; thư mục cha phải tồn tại |
 | `file-delete "<path>"` | `file.delete` | **CONFIRM** | Xóa file/thư mục vào Thùng rác — luôn xác nhận |
 | `file-move "<from>" "<to>"` | `file.move` | ALLOW/**CONFIRM** | Đích đã tồn tại → CONFIRM |
@@ -146,6 +146,16 @@ Mọi lệnh điều khiển đều nhận `--confirm-token <TOKEN>` khi chạy 
 | `shell [--cwd DIR] [--timeout-ms N] -- <argv...>` | `shell.exec` | ALLOW/**CONFIRM**/DENY | Chạy trực tiếp `argv[0]`, không qua `cmd /c`; timeout ≤120000 ms; stdout/stderr cắt 64 KB mỗi luồng. CONFIRM: xóa, gỡ cài đặt, `taskkill`, `shutdown`, `format`… DENY: `-EncodedCommand`, `powershell -Command`, `python -c`, `node -e`, ghi `Run` registry, `schtasks /create`, tắt firewall/Defender, sửa Tailscale… |
 | `shutdown [--restart]` | `system.shutdown` | **CONFIRM** | Tắt/khởi động lại máy — luôn xác nhận |
 | `raw <method> '<json-params>'` | *(bất kỳ)* | *(theo method)* | Đường thoát cho method mới, vd `raw ui.tree '{"format":"compact"}'` |
+
+### File lớn / Excel nặng — đừng kéo cả file về
+
+- **File >1 MB**: `file-read` trả `truncated: true` kèm `next_offset`. Đọc đoạn tiếp theo bằng `--offset <next_offset>` (có thể kèm `--length` nhỏ hơn, tối đa 1048576), lặp tới khi `next_offset: null`. Ví dụ: `file-read "C:\\data\\big.log" --offset 1048576 --length 262144`. Lưu ý: đoạn cắt giữa ký tự UTF-8 nhiều byte có thể mất ký tự ở biên đoạn; cần nguyên văn tuyệt đối thì dùng đoạn nhỏ hơn và chồng lấn vài byte, hoặc lọc ngay trên máy bằng `shell`.
+- **Excel `.xlsx` nặng**: đừng `file-read` cả file. Dùng helper đi kèm Bridge chạy ngay trên máy người dùng qua `shell` (Python stdlib thuần, chỉ trả phần cần thiết):
+  - Xem cấu trúc + 30 dòng đầu: `shell -- python bridge/xlsx_peek.py "C:\\data\\kho.xlsx"` (đường dẫn helper theo vị trí Bridge trên máy người dùng; nếu chưa có, ghi file `xlsx_peek.py` từ repo xuống máy bằng `file-write` rồi chạy).
+  - Sheet khác / nhiều dòng hơn: thêm `--sheet "Tên sheet" --rows 100 --max-cols 12`.
+  - Tìm dòng chứa text: thêm `--grep "AME 2001"` — chỉ trả dòng khớp kèm số dòng.
+  - Kết quả JSON gồm `sheets` (tên, số dòng/cột từng sheet) và `rows` của sheet đã chọn. File `.xls` cũ không đọc được — nhờ người dùng lưu lại dạng `.xlsx`.
+- **CSV/log lớn**: lọc ngay trên máy bằng `shell` trước (ví dụ PowerShell `Select-String`, `Get-Content -Tail 200`) rồi mới đọc phần đã lọc; stdout `shell` cắt 64 KB/luồng nên đừng in cả file.
 
 Ví dụ gộp chuỗi tiết kiệm lượt gọi:
 

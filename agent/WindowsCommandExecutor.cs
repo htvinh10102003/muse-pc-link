@@ -1322,25 +1322,53 @@ internal sealed class WindowsCommandExecutor : MusePcAgent.Core.ICommandExecutor
         if (!File.Exists(fullPath))
             throw new CommandException("not_found", "File không tồn tại: " + fullPath);
 
+        // Đọc theo đoạn (v1.1.1): offset/length tùy chọn, mỗi đoạn tối đa 1 MB.
+        long offset = 0;
+        if (prms.ContainsKey("offset") && prms["offset"] is not null)
+        {
+            offset = P.Long(prms, "offset") ?? throw new CommandException("bad_params", "Tham số offset phải là số nguyên byte >= 0.");
+            if (offset < 0)
+                throw new CommandException("bad_params", "Tham số offset không được âm.");
+        }
+        long length = MaxFileReadBytes;
+        if (prms.ContainsKey("length") && prms["length"] is not null)
+        {
+            length = P.Long(prms, "length") ?? throw new CommandException("bad_params", "Tham số length phải là số nguyên byte trong khoảng 1.." + MaxFileReadBytes + ".");
+            if (length <= 0 || length > MaxFileReadBytes)
+                throw new CommandException("bad_params", "Tham số length phải trong khoảng 1.." + MaxFileReadBytes + " byte (tối đa 1 MB mỗi đoạn).");
+        }
+
         try
         {
             using var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
             long totalSize = fs.Length;
-            byte[] buf = new byte[MaxFileReadBytes + 1];
+            if (offset > totalSize)
+                throw new CommandException("bad_params", "Tham số offset (" + offset + ") vượt quá kích thước file (" + totalSize + " byte).");
+            fs.Seek(offset, SeekOrigin.Begin);
+            int want = (int)Math.Min(length, totalSize - offset);
+            byte[] buf = new byte[want];
             int totalRead = 0;
-            while (totalRead < buf.Length)
+            while (totalRead < want)
             {
                 ct.ThrowIfCancellationRequested();
-                int r = fs.Read(buf, totalRead, buf.Length - totalRead);
+                int r = fs.Read(buf, totalRead, want - totalRead);
                 if (r <= 0) break;
                 totalRead += r;
             }
 
-            bool truncated = totalRead > MaxFileReadBytes || totalSize > MaxFileReadBytes;
-            int keep = Math.Min(totalRead, MaxFileReadBytes);
-            var span = new ReadOnlySpan<byte>(buf, 0, keep);
+            long nextOffsetValue = offset + totalRead;
+            bool truncated = nextOffsetValue < totalSize;
+            var span = new ReadOnlySpan<byte>(buf, 0, totalRead);
+            // Đọc giữa file text: bỏ tối đa 3 byte tiếp nối UTF-8 dở ở đầu đoạn để decode được phần còn lại.
+            var decodeSpan = span;
+            if (offset > 0)
+            {
+                int skip = 0;
+                while (skip < decodeSpan.Length && skip < 3 && (decodeSpan[skip] & 0xC0) == 0x80) skip++;
+                if (skip > 0 && skip < decodeSpan.Length) decodeSpan = decodeSpan.Slice(skip);
+            }
 
-            if (TryDecodeTextFile(span, truncated, out string decodedText, out string encodingName))
+            if (TryDecodeTextFile(decodeSpan, truncated, out string decodedText, out string encodingName))
             {
                 return new JsonObject
                 {
@@ -1348,6 +1376,9 @@ internal sealed class WindowsCommandExecutor : MusePcAgent.Core.ICommandExecutor
                     ["encoding"] = encodingName,
                     ["content"] = CanonicalJson.SanitizeString(decodedText),
                     ["size"] = totalSize,
+                    ["offset"] = offset,
+                    ["bytes_returned"] = totalRead,
+                    ["next_offset"] = truncated ? JsonValue.Create(nextOffsetValue) : null,
                     ["truncated"] = truncated,
                 };
             }
@@ -1360,9 +1391,13 @@ internal sealed class WindowsCommandExecutor : MusePcAgent.Core.ICommandExecutor
                 ["content"] = b64,
                 ["content_base64"] = b64,
                 ["size"] = totalSize,
+                ["offset"] = offset,
+                ["bytes_returned"] = totalRead,
+                ["next_offset"] = truncated ? JsonValue.Create(nextOffsetValue) : null,
                 ["truncated"] = truncated,
             };
         }
+        catch (CommandException) { throw; }
         catch (UnauthorizedAccessException ex)
         {
             throw new CommandException("access_denied", "Không có quyền đọc file: " + ex.Message);

@@ -13,7 +13,7 @@
     <Product>Muse PC Link</Product>
     <AssemblyTitle>Muse PC Link</AssemblyTitle>
     <Description>Muse PC Link — Kết nối an toàn để Muse điều khiển máy tính Windows qua Tailscale</Description>
-    <Version>1.1.0</Version>
+    <Version>1.1.1</Version>
     <ApplicationIcon>..\assets\app.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <!-- PerMonitorV2: đặt duy nhất bằng Application.SetHighDpiMode trong Program.cs (không trùng ở csproj/manifest) -->
