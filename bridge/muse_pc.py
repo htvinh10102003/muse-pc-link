@@ -1367,7 +1367,7 @@ def run_selftest() -> int:
             home = Path(td)
             seed, pub, kp = load_or_create_keys(home)
             assert len(seed) == 32 and len(pub) == 32
-            assert stat.S_IMODE(kp.stat().st_mode) == 0o600, "Khóa Muse phải có quyền 0600"
+            assert os.name == "nt" or stat.S_IMODE(kp.stat().st_mode) == 0o600, "Khóa Muse phải có quyền 0600"
 
             sp = session_file_path(home)
             write_json_600(
@@ -1382,7 +1382,7 @@ def run_selftest() -> int:
                     "opened": False,
                 },
             )
-            assert stat.S_IMODE(sp.stat().st_mode) == 0o600, "session.json phải có quyền 0600"
+            assert os.name == "nt" or stat.S_IMODE(sp.stat().st_mode) == 0o600, "session.json phải có quyền 0600"
 
         # Kiểm parser CLI với các ca dễ vấp: scroll âm, click tọa độ âm, hotkey, shell -- argv
         parser = build_parser()
