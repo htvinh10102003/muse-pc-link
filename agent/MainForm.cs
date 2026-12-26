@@ -21,6 +21,7 @@ internal sealed class MainForm : Form
     private readonly Action _onNewCode;
     private readonly Action _onEmergencyStop;
     private readonly Action _onOpenOnboarding;
+    private readonly Action _onOpenHistory;
 
     private readonly Panel _root;
     private readonly BrandLogoControl _logoControl;
@@ -30,6 +31,11 @@ internal sealed class MainForm : Form
 
     private readonly SurfaceCardPanel _noticeBanner;
     private readonly Label _noticeLabel;
+
+    private readonly SurfaceCardPanel _updateBanner;
+    private readonly Label _updateLabel;
+    private readonly ModernButton _updateButton;
+    private string? _updateUrl;
 
     private readonly Label _codeHeaderLabel;
     private readonly Label _expiryLabel;
@@ -44,6 +50,7 @@ internal sealed class MainForm : Form
 
     private readonly ModernButton _newCodeButton;
     private readonly ModernButton _stopButton;
+    private readonly LinkLabel _historyLink;
     private readonly LinkLabel _guideLink;
 
     private readonly FooterDividerControl _footerDivider;
@@ -63,13 +70,15 @@ internal sealed class MainForm : Form
         Func<AgentUiSnapshot> getSnapshot,
         Action onNewCode,
         Action onEmergencyStop,
-        Action onOpenOnboarding)
+        Action onOpenOnboarding,
+        Action onOpenHistory)
     {
         _donateQr = donateQr;
         _getSnapshot = getSnapshot;
         _onNewCode = onNewCode;
         _onEmergencyStop = onEmergencyStop;
         _onOpenOnboarding = onOpenOnboarding;
+        _onOpenHistory = onOpenHistory;
 
         AutoScaleMode = AutoScaleMode.Dpi;
         Text = AppPaths.AppDisplayName;
@@ -140,6 +149,32 @@ internal sealed class MainForm : Form
         };
         _noticeBanner.Controls.Add(_noticeLabel);
         _root.Controls.Add(_noticeBanner);
+
+        // ---- Thanh thông báo bản mới (ẩn mặc định; chỉ thông báo + mở trang tải, không tự tải/chạy file) ----
+        _updateBanner = new SurfaceCardPanel
+        {
+            FillColor = UiTheme.PrimaryBlueSoft,
+            StrokeColor = Color.FromArgb(191, 219, 254),
+            CornerRadius = 8,
+            Visible = false,
+        };
+        _updateLabel = new Label
+        {
+            AutoSize = false,
+            BackColor = Color.Transparent,
+            Font = UiTheme.FontCaption(8.75f),
+            ForeColor = UiTheme.TextPrimary,
+            TextAlign = ContentAlignment.MiddleLeft,
+        };
+        _updateBanner.Controls.Add(_updateLabel);
+        _updateButton = new ModernButton
+        {
+            Text = "Mở trang tải",
+            ButtonStyle = ModernButtonStyle.Secondary,
+        };
+        _updateButton.Click += OnUpdateButtonClick;
+        _updateBanner.Controls.Add(_updateButton);
+        _root.Controls.Add(_updateBanner);
 
         // ---- Nhãn Mã phiên + thời hạn ----
         _codeHeaderLabel = new Label
@@ -232,6 +267,20 @@ internal sealed class MainForm : Form
             _onEmergencyStop();
         };
         _root.Controls.Add(_stopButton);
+
+        _historyLink = new LinkLabel
+        {
+            Text = "Lịch sử phiên",
+            Font = UiTheme.FontCaption(9f),
+            LinkColor = UiTheme.TextSecondary,
+            ActiveLinkColor = UiTheme.PrimaryBlue,
+            VisitedLinkColor = UiTheme.TextSecondary,
+            LinkBehavior = LinkBehavior.HoverUnderline,
+            AutoSize = false,
+            TextAlign = ContentAlignment.MiddleCenter,
+        };
+        _historyLink.LinkClicked += (_, _) => _onOpenHistory();
+        _root.Controls.Add(_historyLink);
 
         _guideLink = new LinkLabel
         {
@@ -327,6 +376,26 @@ internal sealed class MainForm : Form
         base.OnFormClosing(e);
     }
 
+    private void OnUpdateButtonClick(object? sender, EventArgs e)
+    {
+        // Chỉ mở trang tải chính thức trên trình duyệt; app không tự tải hay chạy file cài đặt.
+        string url = _updateUrl ?? UpdateCheck.ReleasesPageUrl;
+        if (!url.StartsWith("https://github.com/htvinh10102003/muse-pc-link/releases", StringComparison.OrdinalIgnoreCase))
+            url = UpdateCheck.ReleasesPageUrl;
+        try
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = url,
+                UseShellExecute = true,
+            });
+        }
+        catch
+        {
+            // Trình duyệt không mở được: bỏ qua, người dùng vẫn tự vào trang releases được.
+        }
+    }
+
     private void OnDonateLinkClicked(object? sender, LinkLabelLinkClickedEventArgs e)
     {
         if (_donateQr is null)
@@ -377,6 +446,16 @@ internal sealed class MainForm : Form
         _noticeBanner.Visible = hasNotice;
         if (hasNotice)
             _noticeLabel.Text = snap.NoticeMessage!;
+
+        bool hasUpdate = !string.IsNullOrWhiteSpace(snap.UpdateTag);
+        _updateBanner.Visible = hasUpdate;
+        if (hasUpdate)
+        {
+            _updateUrl = snap.UpdateUrl;
+            _updateLabel.Text =
+                $"Đã có Muse PC Link {snap.UpdateTag} (bản hiện tại {AppPaths.AgentVersion}). " +
+                "Bấm nút bên phải để mở trang tải chính thức.";
+        }
 
         _statusPill.SetStatus(snap.VisualState, snap.StatusText);
         _subtitleLabel.Text = snap.SubtitleText;
@@ -483,6 +562,22 @@ internal sealed class MainForm : Form
                 y = _noticeBanner.Bottom + S(14);
             }
 
+            // 2b. Thanh thông báo bản mới (nếu có)
+            if (_updateBanner.Visible)
+            {
+                int upPadX = S(12);
+                int upPadY = S(8);
+                int upBtnW = Math.Max(S(112), TextRenderer.MeasureText(_updateButton.Text, _updateButton.Font).Width + S(24));
+                int upBtnH = S(32);
+                int upInnerW = contentW - upPadX * 2 - upBtnW - S(10);
+                int upTextH = UiTheme.MeasureWrappedTextHeight(_updateLabel.Text, _updateLabel.Font, upInnerW, S(20), S(4));
+                int upBannerH = Math.Max(upTextH, upBtnH) + upPadY * 2;
+                _updateBanner.Bounds = new Rectangle(padX, y, contentW, upBannerH);
+                _updateLabel.Bounds = new Rectangle(upPadX, upPadY, upInnerW, upBannerH - upPadY * 2);
+                _updateButton.Bounds = new Rectangle(contentW - upPadX - upBtnW, (upBannerH - upBtnH) / 2, upBtnW, upBtnH);
+                y = _updateBanner.Bottom + S(14);
+            }
+
             // 3. Hàng tiêu đề mã phiên + thời hạn
             _codeHeaderLabel.Location = new Point(padX, y);
             int headerRowH = Math.Max(S(20), _codeHeaderLabel.PreferredHeight);
@@ -520,7 +615,11 @@ internal sealed class MainForm : Form
             _newCodeButton.Bounds = new Rectangle(padX, y, newCodeW, secBtnH);
             _stopButton.Bounds = new Rectangle(_newCodeButton.Right + S(10), y, stopW, secBtnH);
 
-            int guideLeft = _stopButton.Right + S(10);
+            int historyW = Math.Max(S(86), TextRenderer.MeasureText(_historyLink.Text, _historyLink.Font).Width + S(8));
+            int historyLeft = _stopButton.Right + S(10);
+            _historyLink.Bounds = new Rectangle(historyLeft, y, historyW, secBtnH);
+
+            int guideLeft = _historyLink.Right + S(6);
             int guideW = Math.Max(S(100), clientW - padX - guideLeft);
             _guideLink.Bounds = new Rectangle(guideLeft, y, guideW, secBtnH);
             y = _newCodeButton.Bottom + S(16);
@@ -598,4 +697,6 @@ internal sealed record AgentUiSnapshot(
     int Port,
     string? SessionCode,
     TimeSpan CodeRemaining,
-    string? NoticeMessage);
+    string? NoticeMessage,
+    string? UpdateTag = null,
+    string? UpdateUrl = null);

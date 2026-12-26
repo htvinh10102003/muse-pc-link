@@ -98,6 +98,8 @@ internal sealed class AgentApplicationContext : ApplicationContext
     private readonly ElectronAccessibility _electronAccessibility;
     private readonly WindowsPolicyFacts _policyFacts;
     private readonly PolicyEngine _policyEngine;
+    private readonly MacroStore _macroStore;
+    private readonly UpdateChecker _updateChecker;
     private readonly WindowsCommandExecutor _executor;
     private readonly ActivityTrackingExecutor _activity;
     private readonly ControlBannerOverlay _overlay;
@@ -117,6 +119,8 @@ internal sealed class AgentApplicationContext : ApplicationContext
 
     private MainForm? _mainForm;
     private OnboardingForm? _onboardingForm;
+    private SessionHistoryForm? _historyForm;
+    private DateTimeOffset _lastUpdateCheckAttempt = DateTimeOffset.MinValue;
     private string? _noticeMessage;
     private bool _exiting;
     private bool _overlayAffinityAudited;
@@ -170,7 +174,10 @@ internal sealed class AgentApplicationContext : ApplicationContext
         _captureService = new ScreenCaptureService(_captures, _clock);
         _ocrService = new OcrService(_captureService, _uiSnapshots, _clock);
         _electronAccessibility = new ElectronAccessibility(_audit);
-        _policyFacts = new WindowsPolicyFacts(AppPaths.BaseDirectory, _uiService, _processes);
+        _macroStore = new MacroStore(AppPaths.MacrosPath, _clock);
+        AclHelper.TryRestrictFileToCurrentUser(AppPaths.MacrosPath, out _);
+        _updateChecker = new UpdateChecker(AppPaths.UpdateCheckPath);
+        _policyFacts = new WindowsPolicyFacts(AppPaths.BaseDirectory, _uiService, _processes, _macroStore);
         _policyEngine = new PolicyEngine(_policyFacts);
 
         _executor = new WindowsCommandExecutor(
@@ -184,6 +191,7 @@ internal sealed class AgentApplicationContext : ApplicationContext
             _processes,
             _inputGuard,
             _audit,
+            _macroStore,
             () => _tcpServer?.BoundIpString);
 
         // Banner overlay trên cùng màn hình chính (click-through, loại khỏi ảnh chụp màn hình).
@@ -265,6 +273,7 @@ internal sealed class AgentApplicationContext : ApplicationContext
         };
         _menuNewCodeItem = new ToolStripMenuItem("Tạo mã phiên mới", null, (_, _) => GenerateNewSessionCode());
         _menuStopNowItem = new ToolStripMenuItem("Dừng điều khiển ngay", null, (_, _) => TriggerEmergencyStop(fromHotkey: false));
+        var menuHistoryItem = new ToolStripMenuItem("Lịch sử phiên", null, (_, _) => ShowHistoryWindow());
         var menuOnboardingItem = new ToolStripMenuItem("Làm lại hướng dẫn", null, (_, _) => ShowOnboardingWindow());
         var menuOpenLogsItem = new ToolStripMenuItem("Mở thư mục nhật ký", null, (_, _) => OpenLogsFolder());
         var menuExitItem = new ToolStripMenuItem("Thoát", null, (_, _) => RequestExit());
@@ -275,6 +284,7 @@ internal sealed class AgentApplicationContext : ApplicationContext
         _trayMenu.Items.Add(_menuNewCodeItem);
         _trayMenu.Items.Add(_menuStopNowItem);
         _trayMenu.Items.Add(new ToolStripSeparator());
+        _trayMenu.Items.Add(menuHistoryItem);
         _trayMenu.Items.Add(menuOnboardingItem);
         _trayMenu.Items.Add(menuOpenLogsItem);
         _trayMenu.Items.Add(new ToolStripSeparator());
@@ -312,6 +322,10 @@ internal sealed class AgentApplicationContext : ApplicationContext
         _tcpServer.Start();
         RefreshAllUi();
 
+        // Kiểm tra bản mới tối đa 1 lần/ngày (nền, im lặng khi lỗi mạng; chỉ thông báo + nút mở trang tải).
+        _lastUpdateCheckAttempt = DateTimeOffset.UtcNow;
+        _updateChecker.MaybeCheckInBackground(() => PostToUi(RefreshAllUi));
+
         // 9. Hiển thị màn hình đầu tiên theo trạng thái onboarding_done
         if (!_config.OnboardingDone)
         {
@@ -331,6 +345,14 @@ internal sealed class AgentApplicationContext : ApplicationContext
             _sessions.NotePhysicalInput();
 
         _sessions.Tick();
+
+        // App chạy lâu ở khay hệ thống: mỗi giờ thử lại, UpdateChecker tự chặn ở mức 1 lần/ngày.
+        if (DateTimeOffset.UtcNow - _lastUpdateCheckAttempt >= TimeSpan.FromHours(1))
+        {
+            _lastUpdateCheckAttempt = DateTimeOffset.UtcNow;
+            _updateChecker.MaybeCheckInBackground(() => PostToUi(RefreshAllUi));
+        }
+
         RefreshAllUi();
     }
 
@@ -450,7 +472,8 @@ internal sealed class AgentApplicationContext : ApplicationContext
                 BuildUiSnapshot,
                 GenerateNewSessionCode,
                 () => TriggerEmergencyStop(fromHotkey: false),
-                ShowOnboardingWindow);
+                ShowOnboardingWindow,
+                ShowHistoryWindow);
         }
 
         _mainForm.RefreshView();
@@ -460,6 +483,20 @@ internal sealed class AgentApplicationContext : ApplicationContext
             _mainForm.WindowState = FormWindowState.Normal;
         _mainForm.BringToFront();
         _mainForm.Activate();
+    }
+
+    public void ShowHistoryWindow()
+    {
+        if (_exiting) return;
+        if (_historyForm is null || _historyForm.IsDisposed)
+            _historyForm = new SessionHistoryForm(_appIcon);
+        _historyForm.Reload();
+        if (!_historyForm.Visible)
+            _historyForm.Show();
+        if (_historyForm.WindowState == FormWindowState.Minimized)
+            _historyForm.WindowState = FormWindowState.Normal;
+        _historyForm.BringToFront();
+        _historyForm.Activate();
     }
 
     public void ShowOnboardingWindow()
@@ -591,7 +628,9 @@ internal sealed class AgentApplicationContext : ApplicationContext
             Port: _config.Port,
             SessionCode: encodedCode,
             CodeRemaining: remaining,
-            NoticeMessage: _noticeMessage);
+            NoticeMessage: _noticeMessage,
+            UpdateTag: _updateChecker.PendingUpdate?.Tag,
+            UpdateUrl: _updateChecker.PendingUpdate?.HtmlUrl);
     }
 
     private void RefreshAllUi()
@@ -697,6 +736,10 @@ internal sealed class AgentApplicationContext : ApplicationContext
         if (_mainForm is { IsDisposed: false })
         {
             try { _mainForm.PrepareForExit(); _mainForm.Close(); _mainForm.Dispose(); } catch { }
+        }
+        if (_historyForm is { IsDisposed: false })
+        {
+            try { _historyForm.Close(); _historyForm.Dispose(); } catch { }
         }
 
         try

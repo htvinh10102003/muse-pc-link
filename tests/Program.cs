@@ -61,6 +61,12 @@ internal static class Program
         Run("v1.1.0 Compact DSL & Semantic Flatten: định dạng dòng, ẩn mật khẩu, cắt node, detail/format lỗi", TestCompactDslAndSemanticFlatten);
         Run("v1.1.0 ui.find giới hạn mặc định 5: NormalizeMaxResults, chấm điểm & xếp hạng", TestFindLimitFiveAndRanking);
         Run("v1.1.0 Đo trước-sau: cây UIA 300 node JSON pretty vs compact DSL + ảnh capture 1280 vs 1024 JPEG Q60", TestMeasureBeforeAfter);
+        Run("v1.2.0 Mask dữ liệu nhạy cảm: sk-/JWT/số thẻ/OTP + cửa sổ quản lý mật khẩu", TestSensitiveTextMasking);
+        Run("v1.2.0 MacroStore: lưu/liệt kê/xóa, tên an toàn, giới hạn 50 bước/kích thước", TestMacroStore);
+        Run("v1.2.0 file.patch: khớp duy nhất, .bak, giữ BOM/encoding/CRLF", TestFilePatch);
+        Run("v1.2.0 UpdateCheck: so version, parse release, tối đa 1 lần/ngày", TestUpdateCheck);
+        Run("v1.2.0 JournalHistory: gộp intent/result, không lộ params", TestJournalHistory);
+        Run("v1.2.0 Policy macro/file.patch: confirm nhất quán file.write, fingerprint gắn băm macro", TestMacroAndPatchPolicy);
         Run("Interop C# Core <-> Python Bridge: khóa/phiên 0600, SessionCode & CommandProcessor xác minh phong bì Python", TestPythonBridgeInteropWithoutNetwork);
 
         Console.WriteLine($"=== Tổng kết: {_passed} PASS, {_failed} FAIL ===");
@@ -2449,6 +2455,324 @@ internal static class Program
         return CanonicalJson.Serialize(env);
     }
 
+
+    // =========================================================================
+    // v1.2.0: Mask dữ liệu nhạy cảm chiều đọc
+    // =========================================================================
+    private static void TestSensitiveTextMasking()
+    {
+        // API key sk-...
+        string masked = SensitiveTextMasker.Mask("key là sk-proj-abcdefghijklmnopqrstuvwxyz0123456789 nhé");
+        Assert(!masked.Contains("sk-proj-"), "sk-proj- phải bị che: " + masked);
+        Assert(masked.Contains(SensitiveTextMasker.MaskedApiKey), "Phải có nhãn che API key");
+        Assert(!SensitiveTextMasker.Mask("sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789").Contains("sk-ant"),
+            "sk-ant- phải bị che");
+
+        // JWT
+        string jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3AAAA";
+        masked = SensitiveTextMasker.Mask("token: " + jwt);
+        Assert(!masked.Contains("eyJ"), "JWT phải bị che: " + masked);
+        Assert(masked.Contains(SensitiveTextMasker.MaskedJwt), "Phải có nhãn che JWT");
+
+        // Số thẻ: liền, cách khoảng trắng, cách gạch, Amex 4-6-5
+        foreach (var card in new[] { "4111111111111111", "4111 1111 1111 1111", "4111-1111-1111-1111", "3782 822463 10005", "378282246310005" })
+        {
+            masked = SensitiveTextMasker.Mask("thẻ " + card + " hết hạn 12/28");
+            Assert(!masked.Contains(card), "Số thẻ phải bị che: " + card + " -> " + masked);
+            Assert(masked.Contains(SensitiveTextMasker.MaskedCard), "Phải có nhãn che số thẻ: " + masked);
+        }
+
+        // OTP trong ngữ cảnh (sau và trước), tiếng Việt + tiếng Anh
+        foreach (var (input, secret) in new[]
+        {
+            ("Mã OTP của bạn là 123456, đừng chia sẻ", "123456"),
+            ("mã xác thực: 987654", "987654"),
+            ("Your verification code is 445566", "445566"),
+            ("OTP: 123 456", "123 456"),
+            ("123456 là mã OTP của bạn", "123456"),
+            ("code: 7788", "7788"),
+        })
+        {
+            masked = SensitiveTextMasker.Mask(input);
+            Assert(!masked.Contains(secret), $"OTP phải bị che: {input} -> {masked}");
+            Assert(masked.Contains(SensitiveTextMasker.MaskedOtp), "Phải có nhãn che OTP: " + masked);
+        }
+
+        // Không che nhầm: số điện thoại, ngày tháng, mã đơn, số ngắn không ngữ cảnh
+        foreach (var safe in new[]
+        {
+            "SĐT 0901234567", "Ngày 26/12/2026 lúc 12:05", "mã đơn 123456 đã giao",
+            "Tổng 1.234.567 đồng", "Phòng 402, tầng 12", "version 1.2.0",
+        })
+        {
+            AssertEq(safe, SensitiveTextMasker.Mask(safe), "Không được che nhầm: " + safe);
+        }
+
+        // Đếm số chỗ che + che đệ quy trong JSON
+        var node = JsonNode.Parse("""{"name":"OTP 112233","child":{"value":"sk-abcdefghijklmnopqrstuvwxyz0123"}}""");
+        int count = SensitiveTextMasker.MaskJsonStrings(node);
+        AssertEq(2, count, "MaskJsonStrings phải che 2 chỗ");
+        Assert(!node!.ToJsonString().Contains("112233"), "JSON không còn OTP gốc");
+
+        // Cửa sổ quản lý mật khẩu theo process/title
+        Assert(PasswordManagerWindow.IsPasswordManager("1Password", "1Password"), "1Password process");
+        Assert(PasswordManagerWindow.IsPasswordManager("KeePassXC.exe", "Database.kdbx"), "KeePassXC process");
+        Assert(PasswordManagerWindow.IsPasswordManager("chrome", "Bitwarden - Google Chrome"), "Bitwarden title");
+        Assert(PasswordManagerWindow.IsPasswordManager("dllhost", "Credential Manager"), "Credential Manager title");
+        Assert(!PasswordManagerWindow.IsPasswordManager("notepad", "ghi chú.txt"), "Notepad không phải PM");
+        Assert(!PasswordManagerWindow.IsPasswordManager("chrome", "Tin tức hôm nay"), "Chrome thường không phải PM");
+    }
+
+    // =========================================================================
+    // v1.2.0: MacroStore
+    // =========================================================================
+    private static void TestMacroStore()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "muse-macro-test-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var clock = new ManualClock(new DateTimeOffset(2026, 12, 26, 5, 0, 0, TimeSpan.Zero));
+            var store = new MacroStore(Path.Combine(dir, "macros.json"), clock);
+            var steps = (JsonArray)JsonNode.Parse(
+                """[{"action":"click","x":10,"y":20},{"action":"type","text":"xin chào"},{"action":"hotkey","keys":["enter"]}]""")!;
+
+            Assert(!store.Save("Mở Zalo", "Mở app và gõ lời chào", steps), "Lưu mới không phải ghi đè");
+            Assert(store.Save("mở zalo", "Bản mới", steps), "Lưu trùng tên (không phân biệt hoa thường) là ghi đè");
+            AssertEq(1, store.List().Count, "Chỉ có 1 macro sau ghi đè");
+            var got = store.Get("MỞ ZALO");
+            Assert(got is not null && got.StepCount == 3 && got.Description == "Bản mới", "Đọc lại macro đúng nội dung");
+
+            // Tên không an toàn / path traversal
+            foreach (var bad in new[] { "../evil", "..\\evil", "a/b", "a\\b", "", "  ", "con", "name.", ".hidden", "a:b", new string('x', 65) })
+                Assert(MacroStore.ValidateName(bad, out _) is null, "Tên macro phải bị từ chối: <" + bad + ">");
+            AssertEq("Macro-1_test.v2", MacroStore.ValidateName(" Macro-1_test.v2 ", out _), "Tên hợp lệ được cắt khoảng trắng");
+
+            // Giới hạn bước: 50 được, 51 bị từ chối
+            var steps50 = new JsonArray();
+            for (int i = 0; i < 50; i++) steps50.Add(new JsonObject { ["action"] = "wait", ["ms"] = 10 });
+            Assert(MacroStore.ValidateSteps(steps50, out _, out _), "50 bước phải hợp lệ");
+            var steps51 = (JsonArray)steps50.DeepClone();
+            steps51.Add(new JsonObject { ["action"] = "wait", ["ms"] = 10 });
+            Assert(!MacroStore.ValidateSteps(steps51, out _, out var err51) && err51.Contains("50"),
+                "51 bước phải bị từ chối kèm giới hạn: " + err51);
+
+            // Steps sai cú pháp / rỗng / quá lớn
+            Assert(!MacroStore.ValidateSteps(new JsonArray(), out _, out _), "Steps rỗng bị từ chối");
+            Assert(!MacroStore.ValidateSteps(JsonNode.Parse("""[{"action":"bay"}]"""), out _, out _), "Action lạ bị từ chối");
+            var bigSteps = new JsonArray(new JsonObject
+            {
+                ["action"] = "type",
+                ["text"] = new string('a', MacroStore.MaxStepsJsonBytes),
+            });
+            Assert(!MacroStore.ValidateSteps(bigSteps, out _, out _), "Steps quá 256KB bị từ chối");
+
+            // Xóa
+            Assert(store.Delete("Mở Zalo"), "Xóa macro đã có");
+            Assert(!store.Delete("Mở Zalo"), "Xóa macro không còn nữa trả false");
+            Assert(store.Get("Mở Zalo") is null, "Macro đã xóa không đọc được");
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    // =========================================================================
+    // v1.2.0: file.patch
+    // =========================================================================
+    private static void TestFilePatch()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "muse-patch-test-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            // CRLF + UTF-8 BOM: old_text dùng \n vẫn khớp, file giữ CRLF + BOM, .bak là bản gốc
+            string path = Path.Combine(dir, "a.txt");
+            byte[] original = new byte[] { 0xEF, 0xBB, 0xBF }
+                .Concat(Encoding.UTF8.GetBytes("dòng một\r\ndòng hai\r\ndòng ba\r\n")).ToArray();
+            File.WriteAllBytes(path, original);
+            var result = FilePatcher.Apply(path, "dòng hai\n", "dòng HAI\n");
+            byte[] patched = File.ReadAllBytes(path);
+            Assert(patched.Take(3).SequenceEqual(new byte[] { 0xEF, 0xBB, 0xBF }), "Giữ BOM UTF-8");
+            AssertEq("dòng một\r\ndòng HAI\r\ndòng ba\r\n",
+                Encoding.UTF8.GetString(patched, 3, patched.Length - 3), "Giữ CRLF sau patch");
+            AssertEq("utf-8-bom", result.EncodingName, "Báo đúng encoding");
+            Assert(File.ReadAllBytes(path + ".bak").SequenceEqual(original), ".bak phải là bản gốc nguyên byte");
+
+            // UTF-16LE có BOM
+            string path16 = Path.Combine(dir, "b.txt");
+            var enc16 = new UnicodeEncoding(false, false);
+            File.WriteAllBytes(path16, new byte[] { 0xFF, 0xFE }.Concat(enc16.GetBytes("alpha\nbeta\n")).ToArray());
+            FilePatcher.Apply(path16, "beta", "BETA");
+            byte[] patched16 = File.ReadAllBytes(path16);
+            Assert(patched16.Take(2).SequenceEqual(new byte[] { 0xFF, 0xFE }), "Giữ BOM UTF-16LE");
+            AssertEq("alpha\nBETA\n", enc16.GetString(patched16, 2, patched16.Length - 2), "Nội dung UTF-16LE sau patch");
+
+            // Không khớp / khớp nhiều lần: lỗi rõ, file không đổi
+            string path2 = Path.Combine(dir, "c.txt");
+            File.WriteAllText(path2, "x x x", new UTF8Encoding(false));
+            try
+            {
+                FilePatcher.Apply(path2, "không có", "y");
+                Assert(false, "patch_not_found phải ném lỗi");
+            }
+            catch (CommandException ex) { AssertEq("patch_not_found", ex.Code, "Mã lỗi không khớp"); }
+            try
+            {
+                FilePatcher.Apply(path2, "x", "y");
+                Assert(false, "patch_ambiguous phải ném lỗi");
+            }
+            catch (CommandException ex)
+            {
+                AssertEq("patch_ambiguous", ex.Code, "Mã lỗi khớp nhiều lần");
+                Assert(ex.Message.Contains("3"), "Lỗi ambiguous nêu số lần khớp: " + ex.Message);
+            }
+            AssertEq("x x x", File.ReadAllText(path2), "File không đổi khi patch lỗi");
+            Assert(!File.Exists(path2 + ".bak"), "Patch lỗi không tạo .bak");
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    // =========================================================================
+    // v1.2.0: UpdateCheck
+    // =========================================================================
+    private static void TestUpdateCheck()
+    {
+        Assert(UpdateCheck.IsNewer("v1.2.0", "1.1.1"), "v1.2.0 mới hơn 1.1.1");
+        Assert(!UpdateCheck.IsNewer("v1.2.0", "1.2.0"), "Cùng version không phải bản mới");
+        Assert(!UpdateCheck.IsNewer("v1.1.0", "1.2.0"), "Tag cũ hơn không thông báo");
+        Assert(!UpdateCheck.IsNewer("không-phải-version", "1.2.0"), "Tag hỏng không thông báo");
+        Assert(UpdateCheck.IsNewer("v2.0", "1.9.9"), "v2.0 mới hơn 1.9.9");
+
+        var info = UpdateCheck.TryParseRelease(
+            """{"tag_name":"v1.3.0","html_url":"https://github.com/htvinh10102003/muse-pc-link/releases/tag/v1.3.0","draft":false,"prerelease":false}""");
+        Assert(info is not null && info.Tag == "v1.3.0" && info.HtmlUrl.Contains("/releases/tag/v1.3.0"),
+            "Parse release hợp lệ");
+        Assert(UpdateCheck.TryParseRelease("""{"tag_name":"v9.9.9","draft":true}""") is null, "Draft bị bỏ qua");
+        Assert(UpdateCheck.TryParseRelease("""{"tag_name":"v9.9.9","prerelease":true}""") is null, "Prerelease bị bỏ qua");
+        Assert(UpdateCheck.TryParseRelease("không phải json") is null, "JSON hỏng trả null");
+        var evil = UpdateCheck.TryParseRelease(
+            """{"tag_name":"v1.3.0","html_url":"https://example.com/malware.exe"}""");
+        Assert(evil is not null && evil.HtmlUrl == UpdateCheck.ReleasesPageUrl,
+            "URL ngoài repo chính thức bị thay bằng trang releases mặc định");
+
+        var now = new DateTimeOffset(2026, 12, 26, 12, 0, 0, TimeSpan.Zero);
+        Assert(UpdateCheck.ShouldCheck(null, now), "Chưa từng kiểm tra thì kiểm tra");
+        Assert(!UpdateCheck.ShouldCheck(now.AddHours(-23), now), "Chưa đủ 24 giờ thì không kiểm tra lại");
+        Assert(UpdateCheck.ShouldCheck(now.AddHours(-24), now), "Đủ 24 giờ thì kiểm tra lại");
+        Assert(!UpdateCheck.ShouldCheck(now.AddHours(1), now), "Mốc ở tương lai không kiểm tra");
+
+        var state = new UpdateCheck.State(now, "v1.3.0", UpdateCheck.ReleasesPageUrl);
+        var roundtrip = UpdateCheck.State.FromJson(state.ToJson());
+        AssertEq(now, roundtrip.LastCheckedUtc, "State roundtrip mốc kiểm tra");
+        Assert(roundtrip.PendingUpdate("1.2.0")?.Tag == "v1.3.0", "PendingUpdate khi có bản mới");
+        Assert(roundtrip.PendingUpdate("1.3.0") is null, "Không pending khi đã ở bản mới nhất");
+    }
+
+    // =========================================================================
+    // v1.2.0: JournalHistory
+    // =========================================================================
+    private static void TestJournalHistory()
+    {
+        var lines = new[]
+        {
+            """{"ts":"2026-12-26T05:00:00.000Z","event":"session_open","session":"s1"}""",
+            """{"ts":"2026-12-26T05:00:01.000Z","event":"intent","id":"a","method":"input.type","params":{"text_length":10}}""",
+            """{"ts":"2026-12-26T05:00:02.000Z","event":"result","id":"a","method":"input.type","status":"ok","outcome":"done"}""",
+            """{"ts":"2026-12-26T05:00:03.000Z","event":"intent","id":"b","method":"file.delete","params":{"path":"C:\\secret\\x.txt"}}""",
+            """{"ts":"2026-12-26T05:00:04.000Z","event":"deny","id":"b","method":"file.delete","reason":"policy"}""",
+            """{"ts":"2026-12-26T05:00:05.000Z","event":"result","id":"c","method":"shell.exec","status":"error","outcome":"unknown","error_code":"timeout"}""",
+            "dòng hỏng không phải json",
+            """{"ts":"2026-12-26T05:00:06.000Z","event":"session_end","reason":"UserStop"}""",
+        };
+        var entries = JournalHistory.ParseLines(lines);
+        AssertEq(5, entries.Count, "Gộp intent/result/deny theo id: " + entries.Count);
+        AssertEq("session_end", entries[0].Method, "Mới nhất lên đầu");
+        var typeEntry = entries.First(e => e.Method == "input.type");
+        AssertEq("done", typeEntry.Status, "input.type hoàn thành");
+        AssertEq("denied", entries.First(e => e.Method == "file.delete").Status, "file.delete bị từ chối");
+        var shellEntry = entries.First(e => e.Method == "shell.exec");
+        Assert(shellEntry.Status == "error" && shellEntry.ErrorCode == "timeout", "shell.exec lỗi timeout");
+
+        // Không lộ params/nội dung nhạy cảm trong bất kỳ trường nào của entry
+        string serialized = string.Join("|", entries.Select(e => $"{e.Method}:{e.Status}:{e.Outcome}:{e.ErrorCode}"));
+        Assert(!serialized.Contains("secret") && !serialized.Contains("params"),
+            "Lịch sử không được chứa params/đường dẫn: " + serialized);
+    }
+
+    // =========================================================================
+    // v1.2.0: Policy macro.run / file.patch
+    // =========================================================================
+    private static void TestMacroAndPatchPolicy()
+    {
+        var facts = new FakePolicyFacts();
+        facts.ExistingFiles.Add(PathRules.Normalize(@"C:\Work\existing.txt"));
+        var policy = new PolicyEngine(facts);
+
+        // file.patch nhất quán file.write: file đã có -> CONFIRM, chưa có -> ALLOW (executor báo not_found),
+        // đường dẫn nhạy cảm -> DENY
+        var patchExisting = policy.Evaluate("file.patch", new JsonObject
+        {
+            ["path"] = @"C:\Work\existing.txt", ["old_text"] = "a", ["new_text"] = "b",
+        });
+        AssertEq(Decision.Confirm, patchExisting.Decision, "file.patch file đã có phải CONFIRM như file.write ghi đè");
+        var patchNew = policy.Evaluate("file.patch", new JsonObject
+        {
+            ["path"] = @"C:\Work\chua-co.txt", ["old_text"] = "a", ["new_text"] = "b",
+        });
+        AssertEq(Decision.Allow, patchNew.Decision, "file.patch file chưa có: ALLOW để executor báo not_found");
+        var patchSensitive = policy.Evaluate("file.patch", new JsonObject
+        {
+            ["path"] = @"C:\Users\me\.ssh\id_rsa", ["old_text"] = "a", ["new_text"] = "b",
+        });
+        AssertEq(Decision.Deny, patchSensitive.Decision, "file.patch đường dẫn nhạy cảm bị cấm");
+
+        // macro.save: tên traversal / quá 50 bước bị từ chối ngay ở policy
+        var badSave = policy.Evaluate("macro.save", new JsonObject
+        {
+            ["name"] = "../evil",
+            ["steps"] = JsonNode.Parse("""[{"action":"wait","ms":1}]"""),
+        });
+        AssertEq(Decision.Deny, badSave.Decision, "macro.save tên traversal bị từ chối");
+        var goodSave = policy.Evaluate("macro.save", new JsonObject
+        {
+            ["name"] = "Macro tốt",
+            ["description"] = "mô tả",
+            ["steps"] = JsonNode.Parse("""[{"action":"hotkey","keys":["alt","f4"]}]"""),
+        });
+        AssertEq(Decision.Allow, goodSave.Decision, "macro.save chứa bước CONFIRM vẫn được lưu (hỏi khi chạy)");
+
+        // macro.run: policy từng bước — bước Alt+F4 -> CONFIRM, phím cấm -> DENY, bước thường -> ALLOW
+        facts.Macros["đóng cửa sổ"] = (JsonArray)JsonNode.Parse("""[{"action":"hotkey","keys":["alt","f4"]}]""")!;
+        var runConfirm = policy.Evaluate("macro.run", new JsonObject { ["name"] = "đóng cửa sổ" });
+        AssertEq(Decision.Confirm, runConfirm.Decision, "macro.run chứa bước CONFIRM phải hỏi xác nhận");
+        Assert((runConfirm.DescriptionVi ?? "").Contains("đóng cửa sổ"), "Mô tả confirm nêu tên macro");
+
+        facts.Macros["phím cấm"] = (JsonArray)JsonNode.Parse("""[{"action":"hotkey","keys":["win","r"]}]""")!;
+        AssertEq(Decision.Deny,
+            policy.Evaluate("macro.run", new JsonObject { ["name"] = "phím cấm" }).Decision,
+            "macro.run chứa bước DENY bị cấm");
+
+        facts.Macros["thường"] = (JsonArray)JsonNode.Parse("""[{"action":"wait","ms":100}]""")!;
+        AssertEq(Decision.Allow,
+            policy.Evaluate("macro.run", new JsonObject { ["name"] = "thường" }).Decision,
+            "macro.run bước thường được phép");
+        AssertEq(Decision.Allow,
+            policy.Evaluate("macro.run", new JsonObject { ["name"] = "không tồn tại" }).Decision,
+            "macro.run không tồn tại: ALLOW để executor báo not_found");
+
+        // Fingerprint confirm gắn băm nội dung: macro bị sửa sau khi phát token -> fingerprint khác
+        var runParams = new JsonObject { ["name"] = "đóng cửa sổ" };
+        string fpBefore = ConfirmTokenStore.Fingerprint("macro.run", policy.GetConfirmFingerprintParams("macro.run", runParams));
+        facts.Macros["đóng cửa sổ"] = (JsonArray)JsonNode.Parse("""[{"action":"hotkey","keys":["alt","f4"]},{"action":"wait","ms":1}]""")!;
+        string fpAfter = ConfirmTokenStore.Fingerprint("macro.run", policy.GetConfirmFingerprintParams("macro.run", runParams));
+        Assert(fpBefore != fpAfter, "Sửa macro phải làm fingerprint confirm thay đổi");
+    }
+
     private sealed class FakePolicyFacts : IPolicyFacts
     {
         public string AgentDirectory { get; init; } = @"C:\Program Files\MusePCLink";
@@ -2466,6 +2790,8 @@ internal static class Program
         public HashSet<long> ElevatedWindows { get; } = new();
         public HashSet<long> TaskbarWindows { get; } = new();
         public Dictionary<(int X, int Y), long> PointWindows { get; } = new();
+        public Dictionary<string, JsonArray> Macros { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public JsonArray? GetMacroSteps(string name) => Macros.TryGetValue(name, out var steps) ? steps : null;
 
         public IReadOnlyList<string> ResolvePathCandidates(string path) => new[] { PathRules.ExpandEnv(path, GetEnv) };
         public bool FileExists(string path) => ExistingFiles.Contains(PathRules.Normalize(path));

@@ -17,7 +17,7 @@ namespace MusePcLink;
 internal static class AppPaths
 {
     public const string AppDisplayName = "Muse PC Link";
-    public const string AgentVersion = "1.1.0";
+    public const string AgentVersion = "1.2.0";
     public const string RunRegistryKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     public const string RunRegistryValueName = "MusePCLink";
 
@@ -26,6 +26,10 @@ internal static class AppPaths
     public static string ConfigPath { get; } = Path.Combine(BaseDirectory, "config.json");
     public static string KeysPath { get; } = Path.Combine(BaseDirectory, "agent-keys.json");
     public static string LogsDirectory { get; } = Path.Combine(BaseDirectory, "logs");
+    /// <summary>Kho macro (macro.save/list/run/delete) trong thư mục dữ liệu app cạnh exe.</summary>
+    public static string MacrosPath { get; } = Path.Combine(BaseDirectory, "macros.json");
+    /// <summary>Mốc kiểm tra bản mới gần nhất (tối đa 1 lần/ngày) trong thư mục dữ liệu app cạnh exe.</summary>
+    public static string UpdateCheckPath { get; } = Path.Combine(BaseDirectory, "update-check.json");
 
     private static string ResolveExePath()
     {

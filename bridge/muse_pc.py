@@ -15,6 +15,10 @@ Chức năng:
     trước lệnh con hoặc ngay trong từng lệnh để in thụt lề), find mặc định tối đa 5 kết quả,
     capture mặc định max-width 1024 (thêm --force để bỏ qua tile-diff unchanged phía Agent),
     tree --detail full --compact, snapshot gộp status+windows+tree rút gọn trong 1 JSON.
+  - v1.2.0 hai máy: connect --name nha/cty lưu phiên tại bridge/sessions/<tên>.json (quyền 0600),
+    mọi lệnh nhận --target <tên> (mặc định phiên kết nối gần nhất; session.json cũ là phiên
+    'default' tương thích ngược), lệnh targets liệt kê phiên đã lưu. Thêm macro-save/list/run/
+    delete (macro.* phía Agent), file-patch (file.patch) và adapter MCP ở bridge/mcp_server.py.
 """
 
 from __future__ import annotations
@@ -26,6 +30,7 @@ import hmac
 import io
 import json
 import os
+import re
 import socket
 import stat
 import sys
@@ -38,6 +43,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional, Tuple
 
 SESSION_CODE_PREFIX = "muse-pc://"
+BRIDGE_VERSION = "1.2.0"
 
 # Console Windows mặc định cp1252 không in được tiếng Việt; ép UTF-8 cho stdout/stderr.
 for _stream in (sys.stdout, sys.stderr):
@@ -356,13 +362,177 @@ def key_file_path(home: Optional[Path] = None) -> Path:
     return (home or bridge_home()) / "keys" / "claude_ed25519.json"
 
 
-def session_file_path(home: Optional[Path] = None) -> Path:
-    return (home or bridge_home()) / "session.json"
+DEFAULT_TARGET = "default"
+_TARGET_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+
+
+def validate_target_name(name: Any) -> str:
+    """
+    Tên phiên/máy an toàn làm tên file: 1..32 ký tự a-z, 0-9, '_' hoặc '-', bắt đầu bằng
+    chữ/số (chuẩn hóa về chữ thường). 'default' là phiên cũ bridge/session.json.
+    Chặn mọi dạng path traversal ('../x', 'a/b', tên bắt đầu bằng dấu chấm/gạch).
+    """
+    if not isinstance(name, str) or not name.strip():
+        raise BridgeError(
+            "bad_target_name",
+            "Tên phiên (--name/--target) không được rỗng.",
+            hint="Đặt tên ngắn không dấu, vd: --name nha hoặc --name cty.",
+        )
+    normalized = name.strip().lower()
+    if normalized == DEFAULT_TARGET:
+        return DEFAULT_TARGET
+    if not _TARGET_NAME_RE.match(normalized):
+        raise BridgeError(
+            "bad_target_name",
+            f"Tên phiên không hợp lệ: {name!r}",
+            hint="Tên phiên chỉ gồm 1..32 ký tự a-z, 0-9, '_' hoặc '-', bắt đầu bằng chữ/số (vd: nha, cty, pc-2).",
+        )
+    return normalized
+
+
+def sessions_dir(home: Optional[Path] = None) -> Path:
+    return (home or bridge_home()) / "sessions"
+
+
+def session_file_path(home: Optional[Path] = None, target: Optional[str] = None) -> Path:
+    """
+    Đường dẫn file phiên: không truyền target hoặc target='default' -> bridge/session.json
+    (tương thích ngược); target khác -> bridge/sessions/<tên>.json.
+    """
+    base = home or bridge_home()
+    if target is None:
+        return base / "session.json"
+    name = validate_target_name(target)
+    if name == DEFAULT_TARGET:
+        return base / "session.json"
+    return base / "sessions" / f"{name}.json"
+
+
+def _last_target_path(home: Optional[Path] = None) -> Path:
+    # Dấu chấm đầu tên file: không bao giờ trùng tên phiên hợp lệ (validate cấm).
+    return sessions_dir(home) / ".last.json"
+
+
+def _read_last_target(home: Optional[Path] = None) -> Optional[str]:
+    """Phiên kết nối gần nhất (do connect ghi); None nếu chưa có/hỏng/file phiên đã bị xóa."""
+    lp = _last_target_path(home)
+    try:
+        obj = parse_strict_json(lp.read_text(encoding="utf-8"))
+        name = validate_target_name(obj.get("target")) if isinstance(obj, dict) else None
+    except Exception:
+        return None
+    if name is not None and session_file_path(home, name).exists():
+        return name
+    return None
+
+
+def _write_last_target(home: Optional[Path], name: str) -> None:
+    write_json_600(_last_target_path(home), {"target": name, "updated_at": int(time.time())})
+
+
+def _named_session_files(home: Optional[Path] = None) -> list[Tuple[str, Path]]:
+    """Các file phiên có tên trong bridge/sessions/ (bỏ qua file ẩn/pointer và tên không hợp lệ)."""
+    sd = sessions_dir(home)
+    found: list[Tuple[str, Path]] = []
+    try:
+        entries = sorted(sd.glob("*.json"))
+    except OSError:
+        return found
+    for path in entries:
+        stem = path.name[: -len(".json")]
+        if stem.startswith("."):
+            continue
+        try:
+            name = validate_target_name(stem)
+        except BridgeError:
+            continue
+        if name != DEFAULT_TARGET:
+            found.append((name, path))
+    return found
+
+
+def resolve_target_name(home: Optional[Path] = None, target: Optional[str] = None) -> str:
+    """
+    Xác định phiên sẽ dùng: --target tường minh > phiên kết nối gần nhất (pointer của connect)
+    > session.json cũ ('default') > phiên có tên sửa gần nhất > 'default' (để load_session báo
+    lỗi not_connected với gợi ý connect). Chỉ connect mới đổi phiên mặc định; lệnh chạy với
+    --target tường minh không âm thầm đổi mặc định cho các lệnh sau.
+    """
+    if target is not None:
+        return validate_target_name(target)
+    last = _read_last_target(home)
+    if last is not None:
+        return last
+    if session_file_path(home).exists():
+        return DEFAULT_TARGET
+    named = [(name, path) for name, path in _named_session_files(home) if path.exists()]
+    if named:
+        return max(named, key=lambda item: item[1].stat().st_mtime)[0]
+    return DEFAULT_TARGET
+
+
+def store_session(
+    session_data: dict[str, Any],
+    home: Optional[Path] = None,
+    target: Optional[str] = None,
+) -> Path:
+    """Lưu phiên (quyền 0600) theo tên và ghi nhận là phiên mặc định gần nhất. Trả đường dẫn file."""
+    name = validate_target_name(target) if target is not None else DEFAULT_TARGET
+    data = dict(session_data)
+    data["target"] = name
+    sp = session_file_path(home, name)
+    write_json_600(sp, data)
+    _write_last_target(home, name)
+    return sp
+
+
+def list_targets(home: Optional[Path] = None) -> dict[str, Any]:
+    """
+    Liệt kê phiên đã lưu (tên, máy, host/port, thời gian kết nối/cập nhật/hết hạn, đã mở chưa).
+    TUYỆT ĐỐI không kèm session_secret. Phiên cũ thiếu connected_at thì lấy mtime của file.
+    """
+    candidates: list[Tuple[str, Path]] = [(DEFAULT_TARGET, session_file_path(home))]
+    candidates.extend(_named_session_files(home))
+    existing = [(name, path) for name, path in candidates if path.exists()]
+    default_name = resolve_target_name(home) if existing else None
+
+    entries: list[dict[str, Any]] = []
+    for name, path in existing:
+        try:
+            mtime = int(path.stat().st_mtime)
+        except OSError:
+            mtime = 0
+        entry: dict[str, Any] = {
+            "name": name,
+            "is_default": name == default_name,
+            "session_file": str(path),
+        }
+        try:
+            obj = parse_strict_json(path.read_text(encoding="utf-8"))
+            if not isinstance(obj, dict):
+                raise ValueError("không phải JSON object")
+            entry.update(
+                {
+                    "machine": str(obj.get("machine", "")),
+                    "host": obj.get("host"),
+                    "port": obj.get("port"),
+                    "opened": bool(obj.get("opened", False)),
+                    "connected_at": int(obj["connected_at"]) if isinstance(obj.get("connected_at"), int) else mtime,
+                    "updated_at": int(obj["updated_at"]) if isinstance(obj.get("updated_at"), int) else mtime,
+                    "expires_at": obj.get("expires_at") if isinstance(obj.get("expires_at"), int) else None,
+                }
+            )
+        except Exception as exc:
+            entry.update({"machine": "", "opened": False, "connected_at": mtime, "updated_at": mtime, "error": str(exc)})
+        entries.append(entry)
+
+    entries.sort(key=lambda e: int(e.get("updated_at") or 0), reverse=True)
+    return {"default_target": default_name, "count": len(entries), "targets": entries}
 
 
 def write_json_600(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    if path.parent.name == "keys":
+    if path.parent.name in ("keys", "sessions"):
         try:
             os.chmod(path.parent, 0o700)
         except (OSError, TypeError):
@@ -422,13 +592,21 @@ def load_or_create_keys(home: Optional[Path] = None) -> Tuple[bytes, bytes, Path
     return seed, pub, kp
 
 
-def load_session(home: Optional[Path] = None) -> Tuple[dict[str, Any], Path]:
-    sp = session_file_path(home)
+def load_session(
+    home: Optional[Path] = None, target: Optional[str] = None
+) -> Tuple[dict[str, Any], Path]:
+    name = resolve_target_name(home, target)
+    sp = session_file_path(home, name)
+    connect_hint = (
+        "python3 bridge/muse_pc.py connect <mã phiên>"
+        if name == DEFAULT_TARGET
+        else f"python3 bridge/muse_pc.py connect --name {name} <mã phiên>"
+    )
     if not sp.exists():
         raise BridgeError(
             "not_connected",
-            "Chưa kết nối phiên nào (chưa có bridge/session.json).",
-            hint="Hãy xin người dùng mã phiên muse-pc://... rồi chạy: python3 bridge/muse_pc.py connect <mã phiên>",
+            f"Chưa kết nối phiên '{name}' (chưa có {sp}).",
+            hint=f"Hãy xin người dùng mã phiên muse-pc://... rồi chạy: {connect_hint}",
         )
     try:
         os.chmod(str(sp), 0o600)
@@ -451,7 +629,7 @@ def load_session(home: Optional[Path] = None) -> Tuple[dict[str, Any], Path]:
         raise BridgeError(
             "bad_session_file",
             f"File phiên bị hỏng ({sp}): {exc}",
-            hint="Hãy xin mã phiên mới và chạy lại: python3 bridge/muse_pc.py connect <mã phiên>",
+            hint=f"Hãy xin mã phiên mới và chạy lại: {connect_hint}",
         ) from exc
 
 
@@ -654,6 +832,8 @@ def _budget_ms_for(method: str, params: dict[str, Any]) -> int:
         tms = params.get("timeout_ms")
         base = int(tms) if isinstance(tms, int) and tms > 0 else 30000
         return max(30000, min(base, 120000) + 15000)
+    if method == "macro.run":
+        return 120000
     if method == "input.sequence":
         return 60000
     if method.startswith("file."):
@@ -667,8 +847,10 @@ def send_agent_command(
     home: Optional[Path] = None,
     explicit_proxy: Optional[str] = None,
     direct: bool = False,
+    target: Optional[str] = None,
 ) -> dict[str, Any]:
-    session, sp = load_session(home)
+    target_name = resolve_target_name(home, target)
+    session, sp = load_session(home, target_name)
     claude_seed, claude_pub, _ = load_or_create_keys(home)
     agent_pub = b64_decode_exact(session["agent_public_key"], 32, "agent_public_key")
     session_secret = b64_decode_exact(session["session_secret"], 32, "session_secret")
@@ -679,12 +861,14 @@ def send_agent_command(
         if isinstance(expires_at, int) and not session.get("allow_expired") and time.time() >= expires_at:
             raise BridgeError(
                 "code_expired",
-                "Mã phiên lưu trong session.json đã hết hạn trước khi mở phiên.",
+                f"Mã phiên '{target_name}' đã hết hạn trước khi mở phiên.",
                 hint=_RENEW_HINTS["code_expired"],
             )
 
     next_seq = int(session["seq"]) + 1
     session["seq"] = next_seq
+    session["target"] = target_name
+    session["updated_at"] = int(time.time())
     write_json_600(sp, session)
 
     budget_ms = _budget_ms_for(method, params)
@@ -940,6 +1124,116 @@ def build_paste_params(text: str, confirm_token: Optional[str] = None) -> dict[s
     return _with_confirm({"text": text}, confirm_token)
 
 
+MAX_MACRO_STEPS = 50
+
+
+def validate_macro_name(name: Any) -> str:
+    """Tên macro phía Agent: chuỗi 1..128 ký tự, không chứa ký tự điều khiển (cho phép tiếng Việt)."""
+    if not isinstance(name, str) or not name.strip():
+        raise BridgeError("bad_cli_args", "Tên macro không được rỗng.")
+    cleaned = name.strip()
+    if len(cleaned) > 128 or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise BridgeError("bad_cli_args", "Tên macro tối đa 128 ký tự và không chứa ký tự điều khiển.")
+    return cleaned
+
+
+def validate_macro_steps(steps: Any) -> list[dict[str, Any]]:
+    """Bước macro cùng định dạng bước input.sequence: mảng object có trường 'action'."""
+    if not isinstance(steps, list) or not (1 <= len(steps) <= MAX_MACRO_STEPS):
+        raise BridgeError(
+            "bad_cli_args",
+            f"Macro phải có 1..{MAX_MACRO_STEPS} bước (mảng JSON các object có 'action').",
+        )
+    for idx, item in enumerate(steps):
+        if not isinstance(item, dict) or not isinstance(item.get("action"), str) or not item["action"].strip():
+            raise BridgeError("bad_cli_args", f"Bước {idx + 1} của macro phải là object có trường 'action'.")
+    return steps
+
+
+def parse_macro_steps_file(file_opt: str) -> Tuple[list[dict[str, Any]], Optional[str]]:
+    """
+    Đọc file steps.json cho macro-save: mảng bước [...] hoặc object {"steps": [...],
+    "description": "..."} (description trong file dùng khi không truyền --description).
+    Trả (steps, description_trong_file).
+    """
+    fp = Path(file_opt)
+    if not fp.is_file():
+        raise BridgeError("bad_cli_args", f"Không tìm thấy file JSON macro: {fp}")
+    try:
+        parsed = parse_strict_json(fp.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise BridgeError("bad_cli_args", f"JSON macro không hợp lệ: {exc}") from exc
+    description: Optional[str] = None
+    if isinstance(parsed, list):
+        steps = parsed
+    elif isinstance(parsed, dict) and isinstance(parsed.get("steps"), list):
+        steps = parsed["steps"]
+        if isinstance(parsed.get("description"), str) and parsed["description"].strip():
+            description = parsed["description"].strip()
+    else:
+        raise BridgeError(
+            "bad_cli_args",
+            'File macro phải là mảng JSON các bước [...] hoặc object {"steps": [...]}.',
+        )
+    return validate_macro_steps(steps), description
+
+
+def build_macro_save_params(
+    name: str,
+    steps: list[dict[str, Any]],
+    description: Optional[str] = None,
+    confirm_token: Optional[str] = None,
+) -> dict[str, Any]:
+    """macro.save: lưu macro có tên phía Agent để macro-run lại sau."""
+    prms: dict[str, Any] = {"name": validate_macro_name(name), "steps": validate_macro_steps(steps)}
+    if description is not None and str(description).strip():
+        prms["description"] = str(description).strip()
+    return _with_confirm(prms, confirm_token)
+
+
+def build_macro_name_params(name: str, confirm_token: Optional[str] = None) -> dict[str, Any]:
+    """macro.run / macro.delete: chỉ cần tên macro (+ confirm_token nếu Agent yêu cầu)."""
+    return _with_confirm({"name": validate_macro_name(name)}, confirm_token)
+
+
+def _read_local_text_exact(file_opt: str, label: str) -> str:
+    fp = Path(file_opt)
+    if not fp.is_file():
+        raise BridgeError("bad_cli_args", f"Không tìm thấy file {label}: {fp}")
+    try:
+        return fp.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise BridgeError("bad_cli_args", f"Không đọc được file {label} (UTF-8): {fp}: {exc}") from exc
+
+
+def build_file_patch_params(
+    path: str,
+    search: Optional[str] = None,
+    replace: Optional[str] = None,
+    search_file: Optional[str] = None,
+    replace_file: Optional[str] = None,
+    confirm_token: Optional[str] = None,
+) -> dict[str, Any]:
+    """
+    file.patch: thay đúng đoạn 'search' bằng 'replace' trong file phía Agent.
+    Mỗi phía lấy từ chuỗi trực tiếp (--search/--replace) HOẶC file cục bộ
+    (--search-file/--replace-file, đọc nguyên văn UTF-8, không cắt khoảng trắng).
+    search không được rỗng; replace được rỗng (xóa đoạn).
+    """
+    if (search is None) == (search_file is None):
+        raise BridgeError("bad_cli_args", "file-patch cần đúng một trong --search hoặc --search-file.")
+    if (replace is None) == (replace_file is None):
+        raise BridgeError("bad_cli_args", "file-patch cần đúng một trong --replace hoặc --replace-file.")
+    search_text = search if search is not None else _read_local_text_exact(str(search_file), "--search-file")
+    replace_text = replace if replace is not None else _read_local_text_exact(str(replace_file), "--replace-file")
+    if not search_text:
+        raise BridgeError("bad_cli_args", "Đoạn --search không được rỗng.")
+    if not isinstance(path, str) or not path.strip():
+        raise BridgeError("bad_cli_args", "Thiếu đường dẫn file cho file-patch.")
+    prms: dict[str, Any] = {"path": path, "old_text": search_text, "new_text": replace_text}
+    return _with_confirm(prms, confirm_token)
+
+
 def _normalize_element_ref(raw: Optional[str]) -> Optional[str]:
     """Chấp nhận cả 'e12' lẫn '#e12' (compact DSL in kèm '#'), gửi Agent mã trần."""
     if raw is None:
@@ -1038,6 +1332,14 @@ def cmd_pubkey(args: argparse.Namespace) -> int:
 
 
 def cmd_connect(args: argparse.Namespace) -> int:
+    # --name (hoặc --target ở cấp toàn cục/trong lệnh) đặt tên phiên: nha, cty...
+    # Không đặt tên -> phiên 'default' tại bridge/session.json như cũ.
+    name_opt = getattr(args, "name", None)
+    target_opt = getattr(args, "target", None)
+    if name_opt and target_opt and validate_target_name(name_opt) != validate_target_name(target_opt):
+        raise BridgeError("bad_cli_args", "--name và --target khác nhau; chỉ truyền một tên phiên.")
+    target_name = validate_target_name(name_opt or target_opt) if (name_opt or target_opt) else DEFAULT_TARGET
+
     info = decode_session_code(args.code)
     now_s = int(time.time())
     if not args.allow_expired and now_s >= info["expires_at"]:
@@ -1049,7 +1351,6 @@ def cmd_connect(args: argparse.Namespace) -> int:
 
     _, claude_pub, _ = load_or_create_keys()
     session_id = str(uuid.uuid4())
-    sp = session_file_path()
     session_data: dict[str, Any] = {
         "host": info["host"],
         "port": info["port"],
@@ -1060,15 +1361,18 @@ def cmd_connect(args: argparse.Namespace) -> int:
         "session_id": session_id,
         "seq": 0,
         "opened": False,
+        "connected_at": now_s,
+        "updated_at": now_s,
     }
     if args.allow_expired:
         session_data["allow_expired"] = True
-    write_json_600(sp, session_data)
+    sp = store_session(session_data, target=target_name)
 
     # Tóm tắt JSON (TUYỆT ĐỐI không in session_secret).
     _emit_json(
         {
             "status": "connected_pending_open",
+            "target": target_name,
             "host": info["host"],
             "port": info["port"],
             "machine": info["machine"],
@@ -1081,6 +1385,21 @@ def cmd_connect(args: argparse.Namespace) -> int:
         },
         pretty=_pretty(args),
     )
+    return 0
+
+
+def cmd_targets(args: argparse.Namespace) -> int:
+    """targets: liệt kê phiên đã lưu (tên, máy, thời gian); --target <tên> lọc đúng một phiên."""
+    data = list_targets()
+    filter_opt = getattr(args, "target", None)
+    if filter_opt:
+        wanted = validate_target_name(filter_opt)
+        data = {
+            "default_target": data["default_target"],
+            "count": sum(1 for e in data["targets"] if e["name"] == wanted),
+            "targets": [e for e in data["targets"] if e["name"] == wanted],
+        }
+    _emit_json(data, pretty=_pretty(args))
     return 0
 
 
@@ -1102,6 +1421,7 @@ def _run_remote(args: argparse.Namespace, method: str, params: dict[str, Any], o
         params=params,
         explicit_proxy=getattr(args, "proxy", None),
         direct=getattr(args, "direct", False),
+        target=getattr(args, "target", None),
     )
 
     display_resp = dict(resp)
@@ -1133,13 +1453,15 @@ def cmd_snapshot(args: argparse.Namespace) -> int:
     """
     proxy = getattr(args, "proxy", None)
     direct = getattr(args, "direct", False)
-    status_resp = send_agent_command("system.status", {}, explicit_proxy=proxy, direct=direct)
-    windows_resp = send_agent_command("window.list", {}, explicit_proxy=proxy, direct=direct)
+    target = getattr(args, "target", None)
+    status_resp = send_agent_command("system.status", {}, explicit_proxy=proxy, direct=direct, target=target)
+    windows_resp = send_agent_command("window.list", {}, explicit_proxy=proxy, direct=direct, target=target)
     tree_resp = send_agent_command(
         "ui.tree",
         build_snapshot_tree_params(getattr(args, "hwnd", None)),
         explicit_proxy=proxy,
         direct=direct,
+        target=target,
     )
     merged, all_ok = merge_snapshot_results(status_resp, windows_resp, tree_resp)
     _emit_json(merged, sys.stdout, pretty=_pretty(args))
@@ -1699,6 +2021,163 @@ def run_selftest() -> int:
         assert parser.parse_args(["tree", "123"]).hwnd == "123"
         assert parser.parse_args(["capture", "123"]).max_width is None
 
+    def t_v120_targets_macro_file_patch() -> None:
+        import contextlib
+
+        parser = build_parser()
+
+        def expect_error(fn: Callable[[], Any], label: str) -> None:
+            try:
+                with contextlib.redirect_stderr(io.StringIO()):
+                    fn()
+            except (BridgeError, SystemExit):
+                return
+            raise AssertionError(f"Phải ném BridgeError/SystemExit: {label}")
+
+        # Parse: connect --name cả hai vị trí, --target toàn cục/trong lệnh, targets
+        assert parser.parse_args(["connect", "--name", "nha", "muse-pc://x"]).name == "nha"
+        assert parser.parse_args(["connect", "muse-pc://x", "--name", "cty"]).name == "cty"
+        assert parser.parse_args(["connect", "--target", "nha", "muse-pc://x"]).name == "nha"
+        assert parser.parse_args(["--target", "nha", "status"]).target == "nha"
+        assert parser.parse_args(["status", "--target", "cty"]).target == "cty"
+        assert parser.parse_args(["--target", "nha", "status", "--target", "cty"]).target == "cty"
+        assert parser.parse_args(["status"]).target is None
+        assert parser.parse_args(["targets"]).subcmd == "targets"
+        assert parser.parse_args(["targets", "--target", "nha"]).target == "nha"
+        assert parser.parse_args(["snapshot", "--target", "nha"]).target == "nha"
+        assert parser.parse_args(["shell", "--target", "cty", "--", "git", "status"]).target == "cty"
+        assert parser.parse_args(["launch", "--target", "nha", "notepad.exe"]).target == "nha"
+
+        # Validate tên phiên: chuẩn hóa thường, chặn traversal/ký tự lạ
+        assert validate_target_name("NHA") == "nha"
+        assert validate_target_name(" pc-2_x ") == "pc-2_x"
+        assert validate_target_name("default") == "default"
+        for bad in ("../evil", "a/b", "a\\b", "-nha", ".last", "", "  ", "x" * 33, "nhà", "a b", "a.json"):
+            expect_error(lambda b=bad: validate_target_name(b), f"tên phiên xấu {bad!r}")
+
+        def fake_session(machine: str, connected_at: int) -> dict[str, Any]:
+            return {
+                "host": "100.64.0.20",
+                "port": 47631,
+                "agent_public_key": CROSS_AGENT_PUB_B64,
+                "session_secret": CROSS_SECRET_B64,
+                "machine": machine,
+                "expires_at": connected_at + 900,
+                "session_id": CROSS_SESSION_ID,
+                "seq": 0,
+                "opened": False,
+                "connected_at": connected_at,
+                "updated_at": connected_at,
+            }
+
+        # Lưu/đọc nhiều phiên: default (session.json) + nha + cty, mặc định = kết nối gần nhất
+        with tempfile.TemporaryDirectory(prefix="muse-targets-") as td:
+            home = Path(td)
+            sp_default = store_session(fake_session("PC-DEFAULT", 1000), home=home)
+            assert sp_default == home / "session.json"
+            assert resolve_target_name(home) == "default"
+            sp_nha = store_session(fake_session("PC-NHA", 2000), home=home, target="nha")
+            assert sp_nha == home / "sessions" / "nha.json"
+            assert os.name == "nt" or stat.S_IMODE(sp_nha.stat().st_mode) == 0o600, "sessions/<tên>.json phải 0600"
+            store_session(fake_session("PC-CTY", 3000), home=home, target="cty")
+            assert resolve_target_name(home) == "cty", "mặc định là phiên kết nối gần nhất"
+            assert load_session(home)[0]["machine"] == "PC-CTY"
+            assert load_session(home, "nha")[0]["machine"] == "PC-NHA"
+            assert load_session(home, "default")[0]["machine"] == "PC-DEFAULT"
+            assert load_session(home, "CTY")[0]["machine"] == "PC-CTY", "tên không phân biệt hoa thường"
+            expect_error(lambda: load_session(home, "khong-co"), "phiên chưa kết nối")
+            expect_error(lambda: load_session(home, "../evil"), "target traversal")
+
+            listing = list_targets(home)
+            assert listing["count"] == 3 and listing["default_target"] == "cty"
+            by_name = {e["name"]: e for e in listing["targets"]}
+            assert by_name["nha"]["machine"] == "PC-NHA" and by_name["nha"]["connected_at"] == 2000
+            assert by_name["cty"]["is_default"] is True and by_name["nha"]["is_default"] is False
+            assert CROSS_SECRET_B64 not in json.dumps(listing), "targets không được lộ session_secret"
+
+            # Pointer hỏng/file phiên bị xóa -> rơi về session.json cũ, không sập
+            (home / "sessions" / "cty.json").unlink()
+            assert resolve_target_name(home) == "default"
+
+        # Tương thích ngược: chỉ có session.json kiểu cũ (không target/connected_at)
+        with tempfile.TemporaryDirectory(prefix="muse-legacy-") as td:
+            home = Path(td)
+            legacy = fake_session("PC-CU", 0)
+            legacy.pop("connected_at")
+            legacy.pop("updated_at")
+            write_json_600(session_file_path(home), legacy)
+            assert resolve_target_name(home) == "default"
+            assert load_session(home)[0]["machine"] == "PC-CU"
+            listing = list_targets(home)
+            assert listing["count"] == 1 and listing["targets"][0]["name"] == "default"
+            assert listing["targets"][0]["connected_at"] > 0, "thiếu connected_at thì lấy mtime"
+
+        # Macro: parse lệnh + file steps (mảng và object kèm description) + builder params
+        ns_ms = parser.parse_args(["macro-save", "mo-zalo", "--file", "steps.json", "--description", "Mở Zalo"])
+        assert ns_ms.name == "mo-zalo" and ns_ms.file_opt == "steps.json" and ns_ms.description == "Mở Zalo"
+        assert parser.parse_args(["macro-list"]).subcmd == "macro-list"
+        assert parser.parse_args(["macro-run", "mo-zalo", "--target", "nha"]).target == "nha"
+        assert parser.parse_args(["macro-delete", "mo-zalo"]).name == "mo-zalo"
+        expect_error(lambda: parser.parse_args(["macro-save", "x"]), "macro-save thiếu --file")
+
+        with tempfile.TemporaryDirectory(prefix="muse-macro-") as td:
+            steps_file = Path(td) / "steps.json"
+            steps_file.write_text(
+                '{"description":"Mở Zalo rồi chờ","steps":[{"action":"launch","app":"zalo"},'
+                '{"action":"wait","ms":500}]}',
+                encoding="utf-8",
+            )
+            steps, file_desc = parse_macro_steps_file(str(steps_file))
+            assert len(steps) == 2 and file_desc == "Mở Zalo rồi chờ"
+            assert build_macro_save_params("mo-zalo", steps, file_desc) == {
+                "name": "mo-zalo",
+                "steps": steps,
+                "description": "Mở Zalo rồi chờ",
+            }
+            list_file = Path(td) / "list.json"
+            list_file.write_text('[{"action":"hotkey","keys":["ctrl","s"]}]', encoding="utf-8")
+            steps2, desc2 = parse_macro_steps_file(str(list_file))
+            assert len(steps2) == 1 and desc2 is None
+            assert build_macro_name_params("mo-zalo", "ct_1") == {"name": "mo-zalo", "confirm_token": "ct_1"}
+            empty_file = Path(td) / "empty.json"
+            empty_file.write_text("[]", encoding="utf-8")
+            expect_error(lambda: parse_macro_steps_file(str(empty_file)), "macro 0 bước")
+            bad_file = Path(td) / "bad.json"
+            bad_file.write_text('[{"ms":1}]', encoding="utf-8")
+            expect_error(lambda: parse_macro_steps_file(str(bad_file)), "bước macro thiếu action")
+            expect_error(lambda: parse_macro_steps_file(str(Path(td) / "khong-co.json")), "file macro không tồn tại")
+            expect_error(lambda: build_macro_name_params("  "), "tên macro rỗng")
+        assert _budget_ms_for("macro.run", {}) >= 60000
+
+        # file-patch: parse + builder chuỗi/file, replace rỗng được, trùng/thiếu phía thì lỗi
+        ns_fp = parser.parse_args(["file-patch", "C:\\a.txt", "--search", "cũ", "--replace", "mới"])
+        assert build_file_patch_params(ns_fp.path, ns_fp.search, ns_fp.replace) == {
+            "path": "C:\\a.txt",
+            "old_text": "cũ",
+            "new_text": "mới",
+        }
+        assert build_file_patch_params("C:\\a.txt", search="x", replace="")["new_text"] == ""
+        with tempfile.TemporaryDirectory(prefix="muse-patch-") as td:
+            s_file = Path(td) / "search.txt"
+            r_file = Path(td) / "replace.txt"
+            s_file.write_text("dòng 1\n  thụt lề\n", encoding="utf-8")
+            r_file.write_text("dòng mới\n", encoding="utf-8")
+            ns_fpf = parser.parse_args(
+                ["file-patch", "C:\\a.txt", "--search-file", str(s_file), "--replace-file", str(r_file)]
+            )
+            prms = build_file_patch_params(
+                ns_fpf.path, ns_fpf.search, ns_fpf.replace, ns_fpf.search_file, ns_fpf.replace_file
+            )
+            assert prms["old_text"] == "dòng 1\n  thụt lề\n", "search-file giữ nguyên văn kể cả xuống dòng cuối"
+            assert prms["new_text"] == "dòng mới\n"
+            # Trộn chuỗi + file hai phía khác nhau vẫn được
+            assert build_file_patch_params("p", search="a", replace_file=str(r_file))["new_text"] == "dòng mới\n"
+        expect_error(lambda: build_file_patch_params("p", search="a", search_file="f", replace="b"), "cả --search lẫn --search-file")
+        expect_error(lambda: build_file_patch_params("p", search="a"), "thiếu --replace")
+        expect_error(lambda: build_file_patch_params("p", replace="b"), "thiếu --search")
+        expect_error(lambda: build_file_patch_params("p", search="", replace="b"), "search rỗng")
+        expect_error(lambda: build_file_patch_params("p", search="a", replace_file="/khong/co.txt"), "replace-file không tồn tại")
+
     print("=== Muse PC Link — Bridge Selftest (Python 3 stdlib) ===")
     check("Ed25519 RFC 8032 §7.1 test vectors", t_rfc8032)
     check("Ed25519 từ chối sai khóa, chữ ký sửa, S >= L, y >= P & khóa bậc nhỏ", t_ed25519_negative)
@@ -1707,6 +2186,7 @@ def run_selftest() -> int:
     check("Lưu khóa/phiên quyền 0600 & phân tích tham số CLI", t_storage_permissions_and_cli_parsing)
     check("Proxy Tailscale (HTTPS_PROXY đổi cổng 3130 HTTP CONNECT) & luồng mở phiên", t_proxy_port_3130_and_tunnel)
     check("CLI v1.1.0: paste/act/ocr/tree --detail --compact/capture --force 1024/find mặc định 5/snapshot/--pretty", t_v110_cli_parsing_and_params)
+    check("CLI v1.2.0: hai máy --name/--target/targets + macro-*/file-patch parse, lưu/đọc phiên 0600", t_v120_targets_macro_file_patch)
     print(f"=== Tổng kết: {passed} PASS, {failed} FAIL ===")
     return 0 if failed == 0 else 1
 
@@ -1726,6 +2206,17 @@ def _add_pretty_opt(p: argparse.ArgumentParser, is_root: bool = False) -> None:
     )
 
 
+def _add_target_opt(p: argparse.ArgumentParser, is_root: bool = False) -> None:
+    # default=SUPPRESS ở lệnh con như --pretty: --target toàn cục không bị ghi đè,
+    # --target ngay trong lệnh con vẫn thắng. Không truyền -> phiên kết nối gần nhất.
+    p.add_argument(
+        "--target",
+        default=None if is_root else argparse.SUPPRESS,
+        metavar="TÊN",
+        help="Tên phiên/máy đích (vd: nha, cty; mặc định phiên kết nối gần nhất, xem lệnh targets)",
+    )
+
+
 def _add_transport_opts(p: argparse.ArgumentParser, is_root: bool = False) -> None:
     p.add_argument(
         "--proxy",
@@ -1738,6 +2229,7 @@ def _add_transport_opts(p: argparse.ArgumentParser, is_root: bool = False) -> No
         default=False if is_root else argparse.SUPPRESS,
         help="Kết nối TCP trực tiếp không qua HTTP CONNECT proxy",
     )
+    _add_target_opt(p, is_root=is_root)
     _add_pretty_opt(p, is_root=is_root)
 
 
@@ -1749,15 +2241,31 @@ def build_parser() -> argparse.ArgumentParser:
     _add_transport_opts(parser, is_root=True)
     sub = parser.add_subparsers(dest="subcmd", required=True)
 
-    # connect
-    p_conn = sub.add_parser("connect", help="Giải mã mã phiên muse-pc:// và lưu bridge/session.json (quyền 600)")
+    # connect [--name nha|cty] <mã> — không --name thì phiên 'default' ở bridge/session.json
+    p_conn = sub.add_parser(
+        "connect",
+        help="Giải mã mã phiên muse-pc:// và lưu phiên (quyền 600); --name đặt tên máy (nha/cty)",
+    )
     p_conn.add_argument("code", help="Mã phiên muse-pc://...")
+    p_conn.add_argument(
+        "--name",
+        "--target",
+        dest="name",
+        metavar="TÊN",
+        help="Tên phiên/máy (vd: nha, cty) lưu tại bridge/sessions/<tên>.json; mặc định 'default'",
+    )
     p_conn.add_argument("--allow-expired", action="store_true", help="Cho phép lưu mã đã quá hạn (chỉ dùng khi kiểm thử)")
     _add_pretty_opt(p_conn)
+
+    # targets [--target TÊN] — liệt kê phiên đã lưu
+    p_tg = sub.add_parser("targets", help="Liệt kê phiên/máy đã lưu: tên, máy, thời gian, phiên mặc định")
+    _add_target_opt(p_tg)
+    _add_pretty_opt(p_tg)
 
     # pubkey
     p_pk = sub.add_parser("pubkey", help="In khóa công khai Ed25519 của Muse (tự sinh khóa quyền 600 nếu chưa có)")
     p_pk.add_argument("--raw", action="store_true", help="Chỉ in chuỗi base64 thay vì JSON")
+    _add_target_opt(p_pk)
     _add_pretty_opt(p_pk)
 
     # status
@@ -1945,6 +2453,40 @@ def build_parser() -> argparse.ArgumentParser:
     p_fmk.add_argument("path", help="Đường dẫn thư mục cần tạo")
     _add_transport_opts(p_fmk)
 
+    # file-patch <path> (--search S | --search-file F) (--replace R | --replace-file F)
+    p_fp = sub.add_parser(
+        "file-patch",
+        help="Thay một đoạn văn bản trong file phía Agent (file.patch); đoạn lấy từ chuỗi hoặc file cục bộ",
+    )
+    p_fp.add_argument("path", help="Đường dẫn file đích trên máy Windows")
+    p_fp.add_argument("--search", help="Đoạn văn bản cần tìm (nguyên văn)")
+    p_fp.add_argument("--search-file", help="File cục bộ chứa đoạn cần tìm (UTF-8, nguyên văn)")
+    p_fp.add_argument("--replace", help="Đoạn thay thế (được để rỗng để xóa đoạn search)")
+    p_fp.add_argument("--replace-file", help="File cục bộ chứa đoạn thay thế (UTF-8, nguyên văn)")
+    p_fp.add_argument("--confirm-token", help="Token xác nhận nếu Agent yêu cầu")
+    _add_transport_opts(p_fp)
+
+    # macro-save <tên> --file steps.json [--description ...] / macro-list / macro-run / macro-delete
+    p_ms = sub.add_parser("macro-save", help="Lưu macro có tên phía Agent từ file steps JSON (macro.save)")
+    p_ms.add_argument("name", help="Tên macro")
+    p_ms.add_argument("--file", dest="file_opt", required=True, help="File JSON các bước ([...] hoặc {\"steps\":[...]})")
+    p_ms.add_argument("--description", help="Mô tả macro (mặc định lấy description trong file nếu có)")
+    p_ms.add_argument("--confirm-token", help="Token xác nhận nếu ghi đè macro đã có")
+    _add_transport_opts(p_ms)
+
+    p_ml = sub.add_parser("macro-list", help="Liệt kê macro đã lưu phía Agent (macro.list)")
+    _add_transport_opts(p_ml)
+
+    p_mr = sub.add_parser("macro-run", help="Chạy macro đã lưu phía Agent (macro.run)")
+    p_mr.add_argument("name", help="Tên macro")
+    p_mr.add_argument("--confirm-token", help="Token xác nhận cho macro thuộc nhóm cần duyệt")
+    _add_transport_opts(p_mr)
+
+    p_md = sub.add_parser("macro-delete", help="Xóa macro đã lưu phía Agent (macro.delete)")
+    p_md.add_argument("name", help="Tên macro")
+    p_md.add_argument("--confirm-token", help="Token xác nhận nếu Agent yêu cầu")
+    _add_transport_opts(p_md)
+
     # shell [--cwd DIR] [--timeout-ms N] [--confirm-token T] -- <argv...>
     p_sh = sub.add_parser("shell", help="Chạy lệnh trực tiếp bằng mảng argv, không qua cmd /c (shell.exec)")
     p_sh.add_argument("--cwd", help="Thư mục làm việc")
@@ -1978,6 +2520,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # selftest
     p_self = sub.add_parser("selftest", help="Chạy bộ tự kiểm tra Ed25519 RFC 8032, Canonical JSON, HMAC, Proxy & vector chéo C#")
+    _add_target_opt(p_self)
     _add_pretty_opt(p_self)
 
     return parser
@@ -1994,6 +2537,8 @@ def dispatch(argv: list[str]) -> int:
         return cmd_pubkey(args)
     if cmd == "connect":
         return cmd_connect(args)
+    if cmd == "targets":
+        return cmd_targets(args)
     if cmd == "status":
         return _run_remote(args, "system.status", {})
     if cmd == "windows":
@@ -2110,6 +2655,27 @@ def dispatch(argv: list[str]) -> int:
         return _run_remote(args, "file.move", _with_confirm({"from": args.src, "to": args.dst}, args.confirm_token))
     if cmd == "file-mkdir":
         return _run_remote(args, "file.mkdir", {"path": args.path})
+    if cmd == "file-patch":
+        prms = build_file_patch_params(
+            args.path,
+            search=args.search,
+            replace=args.replace,
+            search_file=args.search_file,
+            replace_file=args.replace_file,
+            confirm_token=args.confirm_token,
+        )
+        return _run_remote(args, "file.patch", prms)
+    if cmd == "macro-save":
+        steps, file_description = parse_macro_steps_file(args.file_opt)
+        description = args.description if args.description is not None else file_description
+        prms = build_macro_save_params(args.name, steps, description, args.confirm_token)
+        return _run_remote(args, "macro.save", prms)
+    if cmd == "macro-list":
+        return _run_remote(args, "macro.list", {})
+    if cmd == "macro-run":
+        return _run_remote(args, "macro.run", build_macro_name_params(args.name, args.confirm_token))
+    if cmd == "macro-delete":
+        return _run_remote(args, "macro.delete", build_macro_name_params(args.name, args.confirm_token))
     if cmd == "shell":
         sh_argv = list(args.argv or [])
         if sh_argv and sh_argv[0] == "--":

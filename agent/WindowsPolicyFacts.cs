@@ -1,3 +1,4 @@
+using System.Text.Json.Nodes;
 using MusePcAgent.Core;
 
 namespace MusePcLink;
@@ -12,12 +13,20 @@ internal sealed class WindowsPolicyFacts : IPolicyFacts
 {
     private readonly UiAutomationService _ui;
     private readonly ProcessTracker _processes;
+    private readonly MacroStore _macros;
 
-    public WindowsPolicyFacts(string agentDirectory, UiAutomationService ui, ProcessTracker processes)
+    public WindowsPolicyFacts(string agentDirectory, UiAutomationService ui, ProcessTracker processes, MacroStore macros)
     {
         AgentDirectory = Path.GetFullPath(agentDirectory);
         _ui = ui;
         _processes = processes;
+        _macros = macros;
+    }
+
+    public JsonArray? GetMacroSteps(string name)
+    {
+        try { return _macros.Get(name)?.Steps; }
+        catch { return null; }
     }
 
     public string AgentDirectory { get; }

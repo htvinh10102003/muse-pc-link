@@ -315,6 +315,17 @@ public sealed class CommandProcessor
 
         var safeParams = AuditSanitizer.SanitizeParams(method, prms);
         bool confirmedByUser = false;
+        if (decision.Decision == Decision.Allow && P.Str(prms, "confirm_token") is string allowToken &&
+            !string.IsNullOrEmpty(allowToken))
+        {
+            // Lệnh tĩnh ALLOW nhưng kèm confirm_token: đây là lần gửi lại sau need_confirm phát sinh
+            // giữa chừng khi chạy (input.sequence/macro.run gặp bước CONFIRM lúc thực thi thật).
+            // Token khớp fingerprint thì ghi nhận đã xác nhận để executor không hỏi lại vòng lặp;
+            // token sai/hết hạn thì bỏ qua, bước CONFIRM thật sẽ phát token mới.
+            confirmedByUser = _confirms.Consume(
+                allowToken, method, _policy.GetConfirmFingerprintParams(method, prms))
+                == ConfirmTokenStore.ConsumeResult.Ok;
+        }
         if (decision.Decision == Decision.Deny)
         {
             TryAudit("deny", new JsonObject { ["id"] = id, ["method"] = method, ["params"] = safeParams, ["reason"] = decision.Reason, ["session"] = sessionId });
@@ -326,7 +337,7 @@ public sealed class CommandProcessor
             string? token = P.Str(prms, "confirm_token");
             if (string.IsNullOrEmpty(token))
             {
-                var issued = _confirms.Issue(method, prms);
+                var issued = _confirms.Issue(method, _policy.GetConfirmFingerprintParams(method, prms));
                 TryAudit("need_confirm", new JsonObject { ["id"] = id, ["method"] = method, ["params"] = safeParams, ["description"] = decision.DescriptionVi, ["session"] = sessionId });
                 var res = new JsonObject
                 {
@@ -336,7 +347,7 @@ public sealed class CommandProcessor
                 };
                 return Finish(id, pinnedKey, BuildResponse(id, "ok", "need_confirm", res, null, null));
             }
-            var cr = _confirms.Consume(token, method, prms);
+            var cr = _confirms.Consume(token, method, _policy.GetConfirmFingerprintParams(method, prms));
             if (cr != ConfirmTokenStore.ConsumeResult.Ok)
             {
                 string why = cr switch

@@ -49,7 +49,7 @@ public static class SequenceRunner
     public const int DefaultExpectTimeoutMs = 600;
     public static readonly TimeSpan MaxTotalDuration = TimeSpan.FromSeconds(40);
 
-    public static bool TryParseSteps(JsonObject prms, out List<SequenceStepSpec> steps, out string errorReason)
+    public static bool TryParseSteps(JsonObject prms, out List<SequenceStepSpec> steps, out string errorReason, int maxSteps = MaxSteps)
     {
         steps = new List<SequenceStepSpec>();
         errorReason = "";
@@ -64,9 +64,9 @@ public static class SequenceRunner
             errorReason = "Mảng steps không được rỗng";
             return false;
         }
-        if (arr.Count > MaxSteps)
+        if (arr.Count > maxSteps)
         {
-            errorReason = $"Số bước vượt quá giới hạn tối đa {MaxSteps} bước (nhận {arr.Count})";
+            errorReason = $"Số bước vượt quá giới hạn tối đa {maxSteps} bước (nhận {arr.Count})";
             return false;
         }
 
@@ -382,9 +382,12 @@ public static class SequenceRunner
         Func<long, ForegroundGuardState>? checkForegroundGuard = null,
         Action<int, CancellationToken>? waitUiIdle = null,
         Func<SequenceExpectSpec, CancellationToken, SequenceExpectCheckResult>? evaluateExpect = null,
-        Func<string?>? captureBreakSnapshot = null)
+        Func<string?>? captureBreakSnapshot = null,
+        int maxSteps = MaxSteps,
+        string confirmMethod = "input.sequence",
+        JsonObject? confirmParams = null)
     {
-        if (!TryParseSteps(rawSequenceParams, out var steps, out var parseErr))
+        if (!TryParseSteps(rawSequenceParams, out var steps, out var parseErr, maxSteps))
             throw new CommandException("bad_params", parseErr);
 
         var sw = Stopwatch.StartNew();
@@ -559,7 +562,9 @@ public static class SequenceRunner
                         desc);
                 }
 
-                var issued = ctx.ConfirmStore.Issue("input.sequence", rawSequenceParams);
+                // macro.run truyền confirmMethod/confirmParams riêng để token gắn với tên + băm nội dung macro,
+                // không dùng lại được nếu macro đã bị sửa sau khi người dùng xác nhận.
+                var issued = ctx.ConfirmStore.Issue(confirmMethod, confirmParams ?? rawSequenceParams);
                 var confirmRes = new JsonObject
                 {
                     ["description"] = desc,

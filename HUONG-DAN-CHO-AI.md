@@ -229,3 +229,27 @@ Báo cáo kết quả rõ ràng, nhắc người dùng có thể bấm **Dừng*
 ---
 
 *Muse PC Link — by Vinh Studio. Giao thức chi tiết: [SPEC.md](SPEC.md). Người dùng cuối: [README.md](README.md).*
+
+
+## 10. Tính năng 1.2.0
+
+### Hai máy song song
+`connect --name nha <mã>` và `connect --name cty <mã>` lưu hai phiên riêng; mọi lệnh nhận `--target nha|cty` (mặc định phiên kết nối gần nhất), `targets` liệt kê phiên đã lưu. Luôn kiểm tra `targets`/`status` trước lệnh quan trọng để chắc đang điều khiển đúng máy.
+
+### Macro việc lặp
+`macro-save <tên> --file steps.json [--description ...]`, `macro-list`, `macro-run <tên>`, `macro-delete <tên>`. Tối đa 50 bước; chạy có guard như `input.sequence`, bước cần xác nhận vẫn hỏi người dùng.
+
+### Sửa file theo khối
+`file-patch <path> --search-file cu.txt --replace-file moi.txt`: đoạn cũ phải khớp đúng 1 lần, app tự lưu `<file>.bak`, giữ encoding/BOM/CRLF. Sửa file đã tồn tại thuộc nhóm xác nhận như ghi đè.
+
+### Adapter MCP
+`bridge/mcp_server.py` là MCP server stdio (20 tool) dùng phiên Bridge hiện có; `--target <tên>` ghim một máy. Cấu hình mẫu Claude Desktop / Cursor / VS Code (đổi đường dẫn tuyệt đối):
+
+```json
+{"mcpServers": {"muse-pc-link": {"command": "python", "args": ["C:/duong-dan/bridge/mcp_server.py", "--target", "nha"]}}}
+```
+
+VS Code dùng khóa `servers` thay `mcpServers` trong `.vscode/mcp.json`, còn lại như trên.
+
+### Chắn rò rỉ chiều đọc + OCR tiếng Việt
+Snapshot/tree/OCR/clipboard/file text tự che API key, JWT, số thẻ, OTP theo ngữ cảnh (`sensitive_masked_count`); cửa sổ ứng dụng mật khẩu trả `masked: true` + cảnh báo thay nội dung — đừng cố vòng qua. `status` có mục `ocr` cho biết OCR tiếng Việt sẵn sàng chưa; thiếu thì hướng dẫn người dùng cài gói ngôn ngữ theo `install_guidance`.

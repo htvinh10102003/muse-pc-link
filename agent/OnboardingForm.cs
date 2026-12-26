@@ -669,7 +669,7 @@ internal sealed class OnboardingForm : Form
                 ? "Trạng thái: Muse đã kết nối và sẵn sàng làm việc."
                 : "Trạng thái: Sẵn sàng ở khay hệ thống, có thể lấy mã phiên bất kỳ lúc nào.";
             _s3SummaryLabel.Text =
-                $"{ipLine}\r\n{sessLine}\r\nNhấp đúp biểu tượng Muse PC Link ở khay hệ thống để xem trạng thái hoặc dừng.";
+                $"{ipLine}\r\n{sessLine}\r\n{OcrService.VietnameseStatusLine()}\r\nNhấp đúp biểu tượng Muse PC Link ở khay hệ thống để xem trạng thái hoặc dừng.";
         }
 
         LayoutScreens();

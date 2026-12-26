@@ -169,7 +169,8 @@ public static class AuditSanitizer
                 (method == "clipboard.write" && k == "text") ||
                 (method == "ui.set_value" && k == "value") ||
                 (method == "ui.act" && k == "value") ||
-                (method == "file.write" && k == "content");
+                (method == "file.write" && k == "content") ||
+                (method == "file.patch" && k is "old_text" or "new_text");
             if (redactLength)
             {
                 int len = v is JsonValue jv && jv.TryGetValue<string>(out var s) ? s.Length : (v?.ToJsonString().Length ?? 0);
@@ -181,7 +182,7 @@ public static class AuditSanitizer
                 o["confirm_token_present"] = true;
                 continue;
             }
-            if (method == "input.sequence" && k == "steps" && v is JsonArray rawSteps)
+            if ((method == "input.sequence" || method == "macro.save") && k == "steps" && v is JsonArray rawSteps)
             {
                 var safeSteps = new JsonArray();
                 foreach (var item in rawSteps)

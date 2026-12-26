@@ -1,5 +1,5 @@
 # Muse PC Link
-*by Vinh Studio — phiên bản 1.1.1, mã nguồn mở (MIT)*
+*by Vinh Studio — phiên bản 1.2.0, mã nguồn mở (MIT)*
 
 ![Logo Muse PC Link](assets/logo-transparent.png)
 
@@ -8,6 +8,8 @@
 Tên gọi "Muse" là tên sản phẩm — **giao thức kết nối là giao thức mở**: bất kỳ AI nào có terminal, nằm trong cùng tailnet với máy Windows và nhận được mã phiên bạn gửi đều nối được qua cầu nối `bridge/muse_pc.py` (Python 3, chỉ thư viện chuẩn). Xem **[HUONG-DAN-CHO-AI.md](HUONG-DAN-CHO-AI.md)** (bản chung cho mọi AI: Muse, Claude Code/Desktop, Codex, Gemini CLI/Antigravity, Cursor/Windsurf/OpenClaw…) và **[HUONG-DAN-CHO-MUSE.md](HUONG-DAN-CHO-MUSE.md)** (phần riêng của Muse). Lưu ý: chat web thường (ChatGPT/Gemini/Claude trên trình duyệt) không có terminal nên **không** nối được — cần agent có terminal thật.
 
 ---
+
+**Mới ở 1.2.0:** bộ cài một chạm (không cần admin) + app tự báo bản mới; lịch sử phiên trong app; macro việc lặp; điều khiển hai máy nhà/công ty song song; OCR tiếng Việt; adapter MCP cho Claude Desktop/Cursor/VS Code; chắn rò rỉ dữ liệu nhạy cảm chiều đọc; sửa file theo khối có sao lưu `.bak`.
 
 **Mới ở 1.1.1:** đọc file lớn theo đoạn (`file-read --offset/--length`, tối đa 1 MB/đoạn kèm `next_offset`) và helper `bridge/xlsx_peek.py` xem nhanh Excel `.xlsx` nặng ngay trên máy (danh sách sheet, dòng đầu, tìm theo từ khóa) mà không kéo cả file về.
 

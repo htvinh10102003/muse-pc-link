@@ -28,6 +28,8 @@ public interface IPolicyFacts
 
     // Các dữ kiện cửa sổ mở rộng cho ui.find / ui.click_element / ui.act / screen.capture SoM / input.sequence (mặc định an toàn cho giả lập):
     ElementFacts? GetElementByMark(int mark, string? captureId = null) => null;
+    /// <summary>Steps của macro đã lưu theo tên (để phân quyền từng bước khi macro.run); null nếu không có macro.</summary>
+    JsonArray? GetMacroSteps(string name) => null;
     long ForegroundWindowHwnd() => 0;
     string? WindowProcessName(long hwnd) => null;
     bool IsAgentWindow(long hwnd) => false;
@@ -45,21 +47,22 @@ public static class Methods
         "window.focus", "ui.invoke", "ui.set_value", "ui.click_element", "ui.act",
         "input.click", "input.type", "input.paste", "input.hotkey", "input.scroll", "input.sequence",
         "app.launch", "clipboard.write", "clipboard.read",
-        "file.list", "file.read", "file.write", "file.delete", "file.move", "file.mkdir",
+        "file.list", "file.read", "file.write", "file.patch", "file.delete", "file.move", "file.mkdir",
+        "macro.save", "macro.list", "macro.run", "macro.delete",
         "shell.exec", "system.shutdown",
     };
 
     /// <summary>Lệnh chỉ đọc: timeout -> not_executed (không có tác dụng phụ).</summary>
     public static readonly HashSet<string> ReadOnly = new(StringComparer.Ordinal)
     {
-        "system.status", "window.list", "ui.tree", "ui.find", "ui.ocr", "screen.capture", "file.list", "file.read", "clipboard.read",
+        "system.status", "window.list", "ui.tree", "ui.find", "ui.ocr", "screen.capture", "file.list", "file.read", "clipboard.read", "macro.list",
     };
 
     /// <summary>Lệnh thao tác giao diện: bị tạm dừng khi người dùng đang dùng chuột/phím.</summary>
     public static readonly HashSet<string> UiControl = new(StringComparer.Ordinal)
     {
         "window.focus", "ui.invoke", "ui.set_value", "ui.click_element", "ui.act",
-        "input.click", "input.type", "input.paste", "input.hotkey", "input.scroll", "input.sequence",
+        "input.click", "input.type", "input.paste", "input.hotkey", "input.scroll", "input.sequence", "macro.run",
     };
 
     public static readonly HashSet<string> TerminalProcesses = new(StringComparer.OrdinalIgnoreCase)
@@ -98,6 +101,9 @@ public static class Methods
             }
             case "input.sequence":
                 return TimeSpan.FromSeconds(45);
+            case "macro.run":
+                // Tối đa 50 bước nhưng SequenceRunner vẫn chặn tổng thời gian chạy 40 giây.
+                return TimeSpan.FromSeconds(50);
             case "shell.exec":
             {
                 long t = 30000;
@@ -106,6 +112,7 @@ public static class Methods
             }
             case "file.read":
             case "file.write":
+            case "file.patch":
             case "file.list":
             case "file.delete":
             case "file.move":
@@ -495,6 +502,52 @@ public sealed class PolicyEngine
             case "input.sequence":
                 return EvaluateSequence(prms);
 
+            case "macro.save":
+            {
+                if (MacroStore.ValidateName(P.Str(prms, "name"), out var nameErr) is null)
+                    return PolicyDecision.Deny("bad_params", nameErr);
+                string? description = P.Str(prms, "description");
+                if (prms["description"] is not null && description is null)
+                    return PolicyDecision.Deny("bad_params", "description phải là chuỗi.");
+                if (description is not null && description.Length > MacroStore.MaxDescriptionLength)
+                    return PolicyDecision.Deny("bad_params", $"description tối đa {MacroStore.MaxDescriptionLength} ký tự.");
+                // Chỉ kiểm cú pháp/giới hạn khi lưu; policy từng bước kiểm lúc macro.run
+                // (bước CONFIRM được phép lưu, sẽ hỏi xác nhận khi chạy).
+                if (!MacroStore.ValidateSteps(prms["steps"], out _, out var stepsErr))
+                    return PolicyDecision.Deny("bad_params", stepsErr);
+                return PolicyDecision.Allow();
+            }
+
+            case "macro.list":
+                return PolicyDecision.Allow();
+
+            case "macro.delete":
+            {
+                if (MacroStore.ValidateName(P.Str(prms, "name"), out var nameErr) is null)
+                    return PolicyDecision.Deny("bad_params", nameErr);
+                return PolicyDecision.Allow();
+            }
+
+            case "macro.run":
+            {
+                string? name = MacroStore.ValidateName(P.Str(prms, "name"), out var nameErr);
+                if (name is null)
+                    return PolicyDecision.Deny("bad_params", nameErr);
+                JsonArray? steps = null;
+                try { steps = _facts.GetMacroSteps(name); }
+                catch { steps = null; }
+                if (steps is null)
+                    return PolicyDecision.Allow(); // executor báo not_found rõ ràng
+                var decision = EvaluateSequence(
+                    new JsonObject { ["steps"] = steps.DeepClone() }, MacroStore.MaxSteps);
+                if (decision.Decision == Decision.Confirm)
+                    return PolicyDecision.Confirm("confirm_required",
+                        $"Macro \"{name}\" chứa bước cần xác nhận. " + (decision.DescriptionVi ?? decision.Reason));
+                if (decision.Decision == Decision.Deny)
+                    return PolicyDecision.Deny(decision.Code, $"Macro \"{name}\": " + decision.Reason);
+                return decision;
+            }
+
             case "app.launch":
             {
                 var app = P.Str(prms, "app") ?? "";
@@ -522,6 +575,24 @@ public sealed class PolicyEngine
                 if (!string.IsNullOrEmpty(path) && _facts.FileExists(path))
                     return PolicyDecision.Confirm("confirm_required", "Muse muốn GHI ĐÈ file đã có: " + Short(path, 260));
                 return PolicyDecision.Allow();
+            }
+
+            case "file.patch":
+            {
+                // Nhất quán với file.write: đường dẫn nhạy cảm bị cấm; sửa file đã tồn tại
+                // (patch luôn sửa file đã có) phải qua CONFIRM như ghi đè, kèm lưu .bak.
+                var path = P.Str(prms, "path");
+                if (PathIsSensitive(path, out var why)) return PolicyDecision.Deny("policy_denied", "Đường dẫn bị cấm: " + why);
+                string? oldText = P.Str(prms, "old_text");
+                string? newText = P.Str(prms, "new_text");
+                if (string.IsNullOrEmpty(oldText) || newText is null)
+                    return PolicyDecision.Deny("bad_params", "Thiếu old_text hoặc new_text.");
+                if (oldText.Length > FilePatcher.MaxTextChars || newText.Length > FilePatcher.MaxTextChars)
+                    return PolicyDecision.Deny("bad_params", $"old_text/new_text tối đa {FilePatcher.MaxTextChars / 1024} nghìn ký tự mỗi đoạn.");
+                if (!string.IsNullOrEmpty(path) && _facts.FileExists(path))
+                    return PolicyDecision.Confirm("confirm_required",
+                        "Muse muốn SỬA file đã có (thay 1 đoạn văn bản, tự lưu bản gốc thành .bak): " + Short(path, 260));
+                return PolicyDecision.Allow(); // file chưa có: executor báo not_found
             }
 
             case "file.delete":
@@ -597,9 +668,31 @@ public sealed class PolicyEngine
     ///    (tránh chặn nhầm khi bước 0 đổi cửa sổ focus khỏi cửa sổ cũ, đồng thời phát hiện sẵn nếu focus sang terminal rồi gõ newline).
     ///  - Khi thực thi thật, SequenceRunner còn kiểm tra lại PolicyEngine.Evaluate trực tiếp trước TỪNG bước.
     /// </summary>
-    private PolicyDecision EvaluateSequence(JsonObject prms)
+    /// <summary>
+    /// Params dùng để gắn fingerprint confirm_token. Riêng macro.run phải kèm băm nội dung steps hiện tại,
+    /// để token đã xác nhận không dùng lại được nếu macro bị sửa/ghi đè/xóa sau khi phát token.
+    /// </summary>
+    public JsonObject GetConfirmFingerprintParams(string method, JsonObject prms)
     {
-        if (!SequenceRunner.TryParseSteps(prms, out var steps, out var parseErr))
+        var copy = (JsonObject)prms.DeepClone();
+        copy.Remove("confirm_token");
+        if (method == "macro.run")
+        {
+            string? name = MacroStore.ValidateName(P.Str(prms, "name"), out _);
+            JsonArray? steps = null;
+            if (name is not null)
+            {
+                try { steps = _facts.GetMacroSteps(name); }
+                catch { steps = null; }
+            }
+            copy["_macro_steps_hash"] = steps is null ? "missing" : MacroStore.StepsHash(steps);
+        }
+        return copy;
+    }
+
+    private PolicyDecision EvaluateSequence(JsonObject prms, int maxSteps = SequenceRunner.MaxSteps)
+    {
+        if (!SequenceRunner.TryParseSteps(prms, out var steps, out var parseErr, maxSteps))
             return PolicyDecision.Deny("bad_params", parseErr);
 
         long simulatedFgHwnd = _facts.ForegroundWindowHwnd();

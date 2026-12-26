@@ -20,6 +20,79 @@ internal sealed class OcrService
     private const int MaxOcrElements = 200;
     private static readonly TimeSpan OcrTimeout = TimeSpan.FromSeconds(5);
 
+    public const string VietnameseInstallGuidance =
+        "Chưa có gói OCR tiếng Việt. Cài bằng: Cài đặt (Settings) > Thời gian & ngôn ngữ (Time & language) > " +
+        "Ngôn ngữ & khu vực (Language & region) > Thêm ngôn ngữ (Add a language) > Tiếng Việt; " +
+        "sau đó mở Tùy chọn ngôn ngữ (Language options) của Tiếng Việt và tải gói nhận dạng ký tự quang học (OCR) nếu Windows yêu cầu.";
+
+    /// <summary>Trạng thái OCR để hiện trong system.status và màn hình hướng dẫn.</summary>
+    public sealed record OcrStatus(
+        bool VietnameseAvailable,
+        string? SelectedLanguage,
+        IReadOnlyList<string> AvailableLanguages);
+
+    private static OcrStatus? _cachedStatus;
+    private static DateTimeOffset _cachedStatusAt = DateTimeOffset.MinValue;
+    private static readonly object StatusLock = new();
+
+    /// <summary>
+    /// Kiểm tra Windows.Media.Ocr có ngôn ngữ tiếng Việt (vi) không; cache 30 giây để
+    /// system.status/onboarding gọi thường xuyên không tốn kém, vẫn nhận ra gói vừa cài.
+    /// </summary>
+    public static OcrStatus GetStatus()
+    {
+        lock (StatusLock)
+        {
+            if (_cachedStatus is not null && DateTimeOffset.UtcNow - _cachedStatusAt < TimeSpan.FromSeconds(30))
+                return _cachedStatus;
+
+            var languages = new List<string>();
+            try
+            {
+                foreach (var lang in OcrEngine.AvailableRecognizerLanguages)
+                    if (!string.IsNullOrEmpty(lang.LanguageTag))
+                        languages.Add(lang.LanguageTag);
+            }
+            catch
+            {
+                // Không liệt kê được ngôn ngữ: coi như chưa có vi, hướng dẫn cài sẽ được hiện.
+            }
+
+            string? vietnamese = languages.FirstOrDefault(
+                t => t.Equals("vi", StringComparison.OrdinalIgnoreCase) ||
+                     t.StartsWith("vi-", StringComparison.OrdinalIgnoreCase));
+            string? selected = vietnamese ?? TryCreateEngine()?.RecognizerLanguage?.LanguageTag;
+            _cachedStatus = new OcrStatus(vietnamese is not null, selected, languages);
+            _cachedStatusAt = DateTimeOffset.UtcNow;
+            return _cachedStatus;
+        }
+    }
+
+    /// <summary>Dòng trạng thái OCR tiếng Việt cho màn hình hướng dẫn.</summary>
+    public static string VietnameseStatusLine()
+    {
+        var status = GetStatus();
+        return status.VietnameseAvailable
+            ? $"OCR tiếng Việt: Đã sẵn sàng ({status.SelectedLanguage})."
+            : "OCR tiếng Việt: Chưa có gói ngôn ngữ. " + VietnameseInstallGuidance;
+    }
+
+    public static JsonObject StatusJson()
+    {
+        var status = GetStatus();
+        var langs = new JsonArray();
+        foreach (var l in status.AvailableLanguages) langs.Add(l);
+        var obj = new JsonObject
+        {
+            ["vietnamese_available"] = status.VietnameseAvailable,
+            ["selected_language"] = status.SelectedLanguage,
+            ["available_languages"] = langs,
+        };
+        if (!status.VietnameseAvailable)
+            obj["install_guidance"] = VietnameseInstallGuidance;
+        return obj;
+    }
+
     private readonly ScreenCaptureService _capture;
     private readonly UiSnapshotStore _snapshots;
     private readonly IClock _clock;
@@ -48,16 +121,37 @@ internal sealed class OcrService
         if (Win32Native.IsProcessElevated(pid))
             throw new CommandException("target_elevated", "Cửa sổ đích đang chạy quyền quản trị (elevated).");
 
+        string winTitle = CanonicalJson.SanitizeString(Win32Native.GetWindowTitle(targetHwnd));
+        string procName = Win32Native.GetProcessNameSafe(pid);
+
+        // Cửa sổ quản lý mật khẩu: trả cảnh báo thay nội dung, không OCR.
+        if (PasswordManagerWindow.IsPasswordManager(procName, winTitle))
+        {
+            return new JsonObject
+            {
+                ["hwnd"] = targetHwnd.ToInt64(),
+                ["pid"] = pid,
+                ["title"] = SensitiveTextMasker.Mask(winTitle),
+                ["process"] = procName,
+                ["format"] = normFormat,
+                ["engine_language"] = GetStatus().SelectedLanguage,
+                ["count"] = 0,
+                ["truncated"] = false,
+                ["masked"] = true,
+                ["warning"] = PasswordManagerWindow.WarningText,
+                ["text"] = PasswordManagerWindow.WarningText,
+                ["snapshot_text"] = PasswordManagerWindow.WarningText,
+                ["elements"] = new JsonArray(),
+            };
+        }
+
         OcrEngine? engine = TryCreateEngine();
         if (engine is null)
         {
             throw new CommandException("ocr_unavailable",
                 "Windows chưa có engine OCR khả dụng (thiếu gói ngôn ngữ OCR). " +
-                "Hãy cài thêm ngôn ngữ trong Windows Settings > Time & language, hoặc dùng ui.tree/screen.capture thay thế.");
+                VietnameseInstallGuidance + " Hoặc dùng ui.tree/screen.capture thay thế.");
         }
-
-        string winTitle = CanonicalJson.SanitizeString(Win32Native.GetWindowTitle(targetHwnd));
-        string procName = Win32Native.GetProcessNameSafe(pid);
 
         using Bitmap raw = _capture.CaptureRawBitmap(targetHwnd, out Rectangle physRect, out _, out _);
         ct.ThrowIfCancellationRequested();
@@ -92,9 +186,14 @@ internal sealed class OcrService
             var fullTextLines = new List<string>();
             bool truncated = false;
 
+            int maskedCount = 0;
             foreach (OcrLine line in ocrResult.Lines)
             {
-                string text = CanonicalJson.SanitizeString(line.Text ?? "").Trim();
+                // Che dữ liệu nhạy cảm ngay khi đọc OCR, trước khi đăng ký nhãn/trả về.
+                var maskedLine = SensitiveTextMasker.MaskWithCount(
+                    CanonicalJson.SanitizeString(line.Text ?? "").Trim());
+                maskedCount += maskedLine.Count;
+                string text = maskedLine.Text;
                 if (text.Length == 0)
                     continue;
                 fullTextLines.Add(text);
@@ -169,16 +268,21 @@ internal sealed class OcrService
             {
                 ["hwnd"] = targetHwnd.ToInt64(),
                 ["pid"] = pid,
-                ["title"] = winTitle,
+                ["title"] = SensitiveTextMasker.Mask(winTitle),
                 ["process"] = procName,
                 ["format"] = normFormat,
                 ["engine_language"] = engine.RecognizerLanguage?.LanguageTag,
+                ["vietnamese_available"] = GetStatus().VietnameseAvailable,
                 ["count"] = elements.Count,
                 ["truncated"] = truncated,
                 ["expires_in_s"] = (int)UiSnapshotStore.SnapshotLifetime.TotalSeconds,
                 ["text"] = string.Join("\n", fullTextLines),
                 ["elements"] = elements,
             };
+            if (maskedCount > 0)
+                result["sensitive_masked_count"] = maskedCount;
+            if (!GetStatus().VietnameseAvailable)
+                result["install_guidance"] = VietnameseInstallGuidance;
             if (normFormat == "compact")
                 result["snapshot_text"] = string.Join("\n", compactLines);
             return result;
@@ -193,9 +297,20 @@ internal sealed class OcrService
     {
         try
         {
-            // Ưu tiên ngôn ngữ hồ sơ người dùng (thường gồm tiếng Việt nếu đã cài), rồi vi-VN, rồi en-US.
-            return OcrEngine.TryCreateFromUserProfileLanguages()
-                   ?? OcrEngine.TryCreateFromLanguage(new Language("vi-VN"))
+            // Tự chọn tiếng Việt nếu máy có gói OCR vi, bất kể ngôn ngữ hồ sơ người dùng là gì;
+            // chưa có vi thì mới lùi về ngôn ngữ hồ sơ rồi en-US.
+            foreach (var lang in OcrEngine.AvailableRecognizerLanguages)
+            {
+                string tag = lang.LanguageTag ?? "";
+                if (tag.Equals("vi", StringComparison.OrdinalIgnoreCase) ||
+                    tag.StartsWith("vi-", StringComparison.OrdinalIgnoreCase))
+                {
+                    var viEngine = OcrEngine.TryCreateFromLanguage(lang);
+                    if (viEngine is not null) return viEngine;
+                }
+            }
+            return OcrEngine.TryCreateFromLanguage(new Language("vi-VN"))
+                   ?? OcrEngine.TryCreateFromUserProfileLanguages()
                    ?? OcrEngine.TryCreateFromLanguage(new Language("en-US"));
         }
         catch

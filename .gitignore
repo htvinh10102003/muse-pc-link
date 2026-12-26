@@ -1,5 +1,34 @@
+# Bí mật & phiên — TUYỆT ĐỐI không commit
+bridge/keys/
+bridge/session.json
+**/agent-keys.json
+**/config.json
+logs/
+*.key
+*.pem
+*.pfx
+.env
+.env.*
+
+# Build .NET
 bin/
 obj/
 dist/
-bridge/keys/
-bridge/session.json
+*.user
+.vs/
+TestResults/
+
+# Python (bridge)
+__pycache__/
+*.pyc
+
+# Gói phát hành cục bộ
+*.zip
+MusePCLink.exe
+
+# Hệ điều hành / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+.work/

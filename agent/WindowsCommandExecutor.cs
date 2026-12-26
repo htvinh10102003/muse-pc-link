@@ -30,6 +30,7 @@ internal sealed class WindowsCommandExecutor : MusePcAgent.Core.ICommandExecutor
     private readonly ProcessTracker _processes;
     private readonly SyntheticInputGuard _inputGuard;
     private readonly AuditLogger _audit;
+    private readonly MacroStore _macros;
     private readonly Func<string?> _getTailnetIp;
     private readonly Stopwatch _uptime = Stopwatch.StartNew();
 
@@ -44,6 +45,7 @@ internal sealed class WindowsCommandExecutor : MusePcAgent.Core.ICommandExecutor
         ProcessTracker processes,
         SyntheticInputGuard inputGuard,
         AuditLogger audit,
+        MacroStore macros,
         Func<string?> getTailnetIp)
     {
         _sessions = sessions;
@@ -56,6 +58,7 @@ internal sealed class WindowsCommandExecutor : MusePcAgent.Core.ICommandExecutor
         _processes = processes;
         _inputGuard = inputGuard;
         _audit = audit;
+        _macros = macros;
         _getTailnetIp = getTailnetIp;
     }
 
@@ -63,7 +66,7 @@ internal sealed class WindowsCommandExecutor : MusePcAgent.Core.ICommandExecutor
     {
         "window.focus", "ui.invoke", "ui.set_value", "ui.click_element", "ui.act",
         "input.click", "input.type", "input.paste", "input.hotkey", "input.scroll",
-        "input.sequence", "app.launch",
+        "input.sequence", "macro.run", "app.launch",
     };
 
     public ExecResult Execute(string method, JsonObject prms, ExecContext ctx, CancellationToken ct)
@@ -128,6 +131,11 @@ internal sealed class WindowsCommandExecutor : MusePcAgent.Core.ICommandExecutor
             "file.list" => ExecResult.Done(ExecFileList(prms, ct)),
             "file.read" => ExecResult.Done(ExecFileRead(prms, ct)),
             "file.write" => ExecResult.Done(ExecFileWrite(prms, ctx, ct)),
+            "file.patch" => ExecResult.Done(ExecFilePatch(prms, ctx, ct)),
+            "macro.save" => ExecResult.Done(ExecMacroSave(prms)),
+            "macro.list" => ExecResult.Done(ExecMacroList()),
+            "macro.run" => ExecMacroRun(prms, ctx, ct),
+            "macro.delete" => ExecResult.Done(ExecMacroDelete(prms)),
             "file.delete" => ExecResult.Done(ExecFileDelete(prms)),
             "file.move" => ExecResult.Done(ExecFileMove(prms, ctx)),
             "file.mkdir" => ExecResult.Done(ExecFileMkdir(prms)),
@@ -151,7 +159,9 @@ internal sealed class WindowsCommandExecutor : MusePcAgent.Core.ICommandExecutor
     {
         IntPtr fg = Win32Native.GetForegroundWindow();
         long hwnd = fg.ToInt64();
-        string title = fg != IntPtr.Zero ? CanonicalJson.SanitizeString(Win32Native.GetWindowTitle(fg)) : "";
+        string title = fg != IntPtr.Zero
+            ? SensitiveTextMasker.Mask(CanonicalJson.SanitizeString(Win32Native.GetWindowTitle(fg)))
+            : "";
         string proc = fg != IntPtr.Zero ? Win32Native.GetProcessNameSafe(Win32Native.GetWindowPid(fg)) : "";
         string? snapshot = _ui.BuildCompactSnapshotText(
             fg, UiTreeFormatter.DefaultActionSnapshotMaxLines, ct);
@@ -279,7 +289,7 @@ internal sealed class WindowsCommandExecutor : MusePcAgent.Core.ICommandExecutor
                 fgObj = new JsonObject
                 {
                     ["hwnd"] = fg.ToInt64(),
-                    ["title"] = CanonicalJson.SanitizeString(Win32Native.GetWindowTitle(fg)),
+                    ["title"] = SensitiveTextMasker.Mask(CanonicalJson.SanitizeString(Win32Native.GetWindowTitle(fg))),
                     ["process"] = Win32Native.GetProcessNameSafe(pid),
                 };
             }
@@ -300,6 +310,7 @@ internal sealed class WindowsCommandExecutor : MusePcAgent.Core.ICommandExecutor
                 ["scaling_percent"] = scaling,
             },
             ["foreground"] = fgObj,
+            ["ocr"] = OcrService.StatusJson(),
             ["tailnet_ip"] = _getTailnetIp(),
             ["port"] = _config.Port,
             ["uptime_s"] = (long)_uptime.Elapsed.TotalSeconds,
@@ -341,7 +352,7 @@ internal sealed class WindowsCommandExecutor : MusePcAgent.Core.ICommandExecutor
             arr.Add(new JsonObject
             {
                 ["hwnd"] = hwnd.ToInt64(),
-                ["title"] = title,
+                ["title"] = SensitiveTextMasker.Mask(title),
                 ["process"] = proc,
                 ["pid"] = pid,
                 ["rect"] = new JsonObject
@@ -555,7 +566,7 @@ internal sealed class WindowsCommandExecutor : MusePcAgent.Core.ICommandExecutor
         return new JsonObject
         {
             ["element_id"] = elementId,
-            ["name"] = item.Name,
+            ["name"] = SensitiveTextMasker.Mask(item.Name),
             ["control_type"] = item.ControlType,
             ["x"] = physX,
             ["y"] = physY,
@@ -662,7 +673,7 @@ internal sealed class WindowsCommandExecutor : MusePcAgent.Core.ICommandExecutor
             {
                 ["mark"] = mark,
                 ["element_id"] = item.Id,
-                ["name"] = item.Name,
+                ["name"] = SensitiveTextMasker.Mask(item.Name),
                 ["x"] = markX,
                 ["y"] = markY,
                 ["button"] = button,
@@ -731,10 +742,18 @@ internal sealed class WindowsCommandExecutor : MusePcAgent.Core.ICommandExecutor
         Thread.Sleep(180);
     }
 
-    private ExecResult ExecInputSequence(JsonObject prms, ExecContext ctx, CancellationToken ct)
+    private ExecResult ExecInputSequence(JsonObject prms, ExecContext ctx, CancellationToken ct) =>
+        ExecSequenceCore(prms, ctx, ct);
+
+    private ExecResult ExecSequenceCore(
+        JsonObject prms, ExecContext ctx, CancellationToken ct,
+        int maxSteps = SequenceRunner.MaxSteps,
+        string confirmMethod = "input.sequence",
+        JsonObject? confirmParams = null)
     {
         // Guarded sequence qua SequenceRunner của core: expect (inline/độc lập), wait_ui_idle,
         // guard foreground sau bước focus, policy kiểm lại từng bước, snapshot_text tại điểm gãy.
+        // macro.run dùng chung đường này với giới hạn 50 bước và confirm_token gắn băm nội dung macro.
         return SequenceRunner.Execute(
             rawSequenceParams: prms,
             ctx: ctx,
@@ -788,7 +807,10 @@ internal sealed class WindowsCommandExecutor : MusePcAgent.Core.ICommandExecutor
             waitUiIdle: (maxMs, stepCt) => WaitForQuiescence(maxMs, stepCt),
             evaluateExpect: (expect, stepCt) => EvaluateExpect(expect, stepCt),
             captureBreakSnapshot: () => _ui.BuildCompactSnapshotText(
-                IntPtr.Zero, UiTreeFormatter.DefaultActionSnapshotMaxLines, ct));
+                IntPtr.Zero, UiTreeFormatter.DefaultActionSnapshotMaxLines, ct),
+            maxSteps: maxSteps,
+            confirmMethod: confirmMethod,
+            confirmParams: confirmParams);
     }
 
     /// <summary>
@@ -1245,12 +1267,16 @@ internal sealed class WindowsCommandExecutor : MusePcAgent.Core.ICommandExecutor
             text = text.Substring(0, MaxClipboardChars);
             truncated = true;
         }
-        return new JsonObject
+        var masked = SensitiveTextMasker.MaskWithCount(CanonicalJson.SanitizeString(text));
+        var result = new JsonObject
         {
-            ["text"] = CanonicalJson.SanitizeString(text),
+            ["text"] = masked.Text,
             ["length"] = text.Length,
             ["truncated"] = truncated,
         };
+        if (masked.Count > 0)
+            result["sensitive_masked_count"] = masked.Count;
+        return result;
     }
 
     // =========================================================================
@@ -1370,17 +1396,21 @@ internal sealed class WindowsCommandExecutor : MusePcAgent.Core.ICommandExecutor
 
             if (TryDecodeTextFile(decodeSpan, truncated, out string decodedText, out string encodingName))
             {
-                return new JsonObject
+                var maskedContent = SensitiveTextMasker.MaskWithCount(CanonicalJson.SanitizeString(decodedText));
+                var textResult = new JsonObject
                 {
                     ["path"] = fullPath,
                     ["encoding"] = encodingName,
-                    ["content"] = CanonicalJson.SanitizeString(decodedText),
+                    ["content"] = maskedContent.Text,
                     ["size"] = totalSize,
                     ["offset"] = offset,
                     ["bytes_returned"] = totalRead,
                     ["next_offset"] = truncated ? JsonValue.Create(nextOffsetValue) : null,
                     ["truncated"] = truncated,
                 };
+                if (maskedContent.Count > 0)
+                    textResult["sensitive_masked_count"] = maskedContent.Count;
+                return textResult;
             }
 
             string b64 = Convert.ToBase64String(span);
@@ -1468,6 +1498,114 @@ internal sealed class WindowsCommandExecutor : MusePcAgent.Core.ICommandExecutor
             ["path"] = fullPath,
             ["bytes_written"] = bytes.Length,
         };
+    }
+
+    private JsonObject ExecFilePatch(JsonObject prms, ExecContext ctx, CancellationToken ct)
+    {
+        string fullPath = _facts.ResolveSafeFullPath(P.Str(prms, "path"));
+        string oldText = P.Str(prms, "old_text") ?? throw new CommandException("bad_params", "Thiếu tham số old_text.");
+        string newText = P.Str(prms, "new_text") ?? throw new CommandException("bad_params", "Thiếu tham số new_text.");
+
+        string? parentDir = Path.GetDirectoryName(fullPath);
+        if (!string.IsNullOrEmpty(parentDir))
+            _facts.AssertSafePath(parentDir);
+
+        // Nhất quán với file.write: sửa file đã có phải được người dùng xác nhận (CONFIRM ở PolicyEngine).
+        if (File.Exists(fullPath) && !ctx.ConfirmedByUser)
+            throw new CommandException("policy_denied", "Sửa file đã tồn tại cần người dùng xác nhận trước (như ghi đè của file.write).");
+
+        var result = FilePatcher.Apply(fullPath, oldText, newText, ct);
+        return new JsonObject
+        {
+            ["path"] = fullPath,
+            ["backup_path"] = result.BackupPath,
+            ["encoding"] = result.EncodingName,
+            ["bytes_written"] = result.BytesWritten,
+            ["occurrences"] = result.Occurrences,
+        };
+    }
+
+    // =========================================================================
+    // 5b. Macro phía Agent (macro.save/list/run/delete)
+    // =========================================================================
+
+    private JsonObject ExecMacroSave(JsonObject prms)
+    {
+        string name = MacroStore.ValidateName(P.Str(prms, "name"), out var nameErr)
+            ?? throw new CommandException("bad_params", nameErr);
+        string description = P.Str(prms, "description") ?? "";
+        if (description.Length > MacroStore.MaxDescriptionLength)
+            throw new CommandException("bad_params", $"description tối đa {MacroStore.MaxDescriptionLength} ký tự.");
+        if (!MacroStore.ValidateSteps(prms["steps"], out var steps, out var stepsErr))
+            throw new CommandException("bad_params", stepsErr);
+
+        bool overwritten = _macros.Save(name, description, steps);
+        // Steps có thể chứa văn bản gõ nhạy cảm: khóa ACL chỉ user hiện tại như config/nhật ký.
+        AclHelper.TryRestrictFileToCurrentUser(AppPaths.MacrosPath, out _);
+        return new JsonObject
+        {
+            ["name"] = name,
+            ["description"] = description,
+            ["step_count"] = steps.Count,
+            ["overwritten"] = overwritten,
+        };
+    }
+
+    private JsonObject ExecMacroList()
+    {
+        var arr = new JsonArray();
+        foreach (var macro in _macros.List())
+        {
+            arr.Add(new JsonObject
+            {
+                ["name"] = macro.Name,
+                ["description"] = macro.Description,
+                ["step_count"] = macro.StepCount,
+                ["updated_utc"] = macro.UpdatedUtc == DateTimeOffset.MinValue
+                    ? null
+                    : macro.UpdatedUtc.ToString("O"),
+            });
+        }
+        return new JsonObject
+        {
+            ["macros"] = arr,
+            ["count"] = arr.Count,
+        };
+    }
+
+    private JsonObject ExecMacroDelete(JsonObject prms)
+    {
+        string name = MacroStore.ValidateName(P.Str(prms, "name"), out var nameErr)
+            ?? throw new CommandException("bad_params", nameErr);
+        if (!_macros.Delete(name))
+            throw new CommandException("not_found", "Không có macro tên \"" + name + "\".");
+        return new JsonObject
+        {
+            ["name"] = name,
+            ["deleted"] = true,
+        };
+    }
+
+    private ExecResult ExecMacroRun(JsonObject prms, ExecContext ctx, CancellationToken ct)
+    {
+        string name = MacroStore.ValidateName(P.Str(prms, "name"), out var nameErr)
+            ?? throw new CommandException("bad_params", nameErr);
+        var macro = _macros.Get(name)
+            ?? throw new CommandException("not_found", "Không có macro tên \"" + name + "\". Dùng macro.list để xem danh sách.");
+
+        // Chạy đúng như input.sequence có guard (expect, guard foreground, policy kiểm lại từng bước,
+        // snapshot_text tại điểm gãy); bước CONFIRM đã được PolicyEngine hỏi xác nhận trước khi vào đây,
+        // và confirm_token gắn với băm nội dung macro để macro bị sửa sau xác nhận không chạy lén được.
+        var sequenceParams = new JsonObject { ["steps"] = macro.Steps.DeepClone() };
+        var confirmParams = _policy.GetConfirmFingerprintParams("macro.run", prms);
+        var result = ExecSequenceCore(
+            sequenceParams, ctx, ct,
+            maxSteps: MacroStore.MaxSteps,
+            confirmMethod: "macro.run",
+            confirmParams: confirmParams);
+        if (result.Result is JsonObject obj)
+            obj["macro"] = name;
+        return result;
     }
 
     private JsonObject ExecFileDelete(JsonObject prms)

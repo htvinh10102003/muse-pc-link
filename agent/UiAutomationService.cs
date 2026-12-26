@@ -244,6 +244,26 @@ internal sealed class UiAutomationService
         string winTitle = CanonicalJson.SanitizeString(Win32Native.GetWindowTitle(targetHwnd));
         string procName = Win32Native.GetProcessNameSafe(pid);
 
+        // Cửa sổ quản lý mật khẩu: trả cảnh báo thay nội dung, không đọc cây giao diện.
+        if (PasswordManagerWindow.IsPasswordManager(procName, winTitle))
+        {
+            return new JsonObject
+            {
+                ["hwnd"] = targetHwnd.ToInt64(),
+                ["pid"] = pid,
+                ["title"] = SensitiveTextMasker.Mask(winTitle),
+                ["process"] = procName,
+                ["detail"] = normDetail,
+                ["format"] = normFormat,
+                ["node_count"] = 0,
+                ["truncated"] = false,
+                ["masked"] = true,
+                ["warning"] = PasswordManagerWindow.WarningText,
+                ["snapshot_text"] = PasswordManagerWindow.WarningText,
+                ["root"] = null,
+            };
+        }
+
         var rawTree = CaptureRawTree(targetHwnd, ct, out bool hitDeadline);
         if (rawTree is null)
             throw new CommandException("timeout", "Đọc cây giao diện quá thời gian 3 giây.", "not_executed");
@@ -257,11 +277,16 @@ internal sealed class UiAutomationService
             normFormat,
             node => RegisterRawNode(node, targetHwnd, pid, winTitle, procName, now));
 
+        // Che dữ liệu nhạy cảm (API key/JWT/số thẻ/OTP) trong mọi chuỗi trả về, mặc định bật.
+        int maskedCount = SensitiveTextMasker.MaskJsonStrings(rootJson);
+        var maskedCompact = SensitiveTextMasker.MaskWithCount(compactText ?? "");
+        maskedCount += maskedCompact.Count;
+
         var result = new JsonObject
         {
             ["hwnd"] = targetHwnd.ToInt64(),
             ["pid"] = pid,
-            ["title"] = winTitle,
+            ["title"] = SensitiveTextMasker.Mask(winTitle),
             ["process"] = procName,
             ["detail"] = normDetail,
             ["format"] = normFormat,
@@ -270,8 +295,10 @@ internal sealed class UiAutomationService
             ["expires_in_s"] = (int)UiSnapshotStore.SnapshotLifetime.TotalSeconds,
             ["root"] = rootJson,
         };
+        if (maskedCount > 0)
+            result["sensitive_masked_count"] = maskedCount;
         if (normFormat == "compact")
-            result["snapshot_text"] = compactText ?? "";
+            result["snapshot_text"] = maskedCompact.Text;
         return result;
     }
 
@@ -294,6 +321,8 @@ internal sealed class UiAutomationService
 
             string winTitle = CanonicalJson.SanitizeString(Win32Native.GetWindowTitle(targetHwnd));
             string procName = Win32Native.GetProcessNameSafe(pid);
+            if (PasswordManagerWindow.IsPasswordManager(procName, winTitle))
+                return PasswordManagerWindow.WarningText;
             var rawTree = CaptureRawTree(targetHwnd, ct, out _, TimeSpan.FromMilliseconds(900));
             if (rawTree is null)
                 return null;
@@ -305,7 +334,7 @@ internal sealed class UiAutomationService
                 "compact",
                 node => RegisterRawNode(node, targetHwnd, pid, winTitle, procName, now),
                 maxNodesOverride: Math.Max(1, maxLines));
-            return compactText;
+            return SensitiveTextMasker.Mask(compactText);
         }
         catch
         {
@@ -509,6 +538,22 @@ internal sealed class UiAutomationService
         string procName = Win32Native.GetProcessNameSafe(pid);
         string cleanQuery = CanonicalJson.SanitizeString(query).Trim();
 
+        if (PasswordManagerWindow.IsPasswordManager(procName, winTitle))
+        {
+            return new JsonObject
+            {
+                ["hwnd"] = targetHwnd.ToInt64(),
+                ["title"] = SensitiveTextMasker.Mask(winTitle),
+                ["process"] = procName,
+                ["query"] = cleanQuery,
+                ["count"] = 0,
+                ["truncated"] = false,
+                ["masked"] = true,
+                ["warning"] = PasswordManagerWindow.WarningText,
+                ["elements"] = new JsonArray(),
+            };
+        }
+
         CaptureItem? latestCap = captures.TryGetLatestForWindow(targetHwnd);
         IntRect? latestCapRect = latestCap is null
             ? null
@@ -647,7 +692,7 @@ internal sealed class UiAutomationService
             var itemJson = new JsonObject
             {
                 ["element_id"] = snap.Id,
-                ["name"] = cand.Label,
+                ["name"] = SensitiveTextMasker.Mask(cand.Label),
                 ["control_type"] = cand.CtrlName,
                 ["score"] = cand.Score,
                 ["rect"] = new JsonObject
@@ -688,7 +733,7 @@ internal sealed class UiAutomationService
         return new JsonObject
         {
             ["hwnd"] = targetHwnd.ToInt64(),
-            ["title"] = winTitle,
+            ["title"] = SensitiveTextMasker.Mask(winTitle),
             ["process"] = procName,
             ["query"] = cleanQuery,
             ["count"] = results.Count,
@@ -726,6 +771,9 @@ internal sealed class UiAutomationService
 
         string winTitle = CanonicalJson.SanitizeString(Win32Native.GetWindowTitle(targetHwnd));
         string procName = Win32Native.GetProcessNameSafe(pid);
+        // Cửa sổ quản lý mật khẩu: không trích nhãn phần tử (ảnh chụp vẫn theo lệnh screen.capture).
+        if (PasswordManagerWindow.IsPasswordManager(procName, winTitle))
+            return arr;
         var capPhys = new IntRect(
             capItem.PhysicalRect.X,
             capItem.PhysicalRect.Y,
@@ -866,7 +914,7 @@ internal sealed class UiAutomationService
             {
                 ["mark"] = m.Mark,
                 ["element_id"] = m.Item.ElementId,
-                ["name"] = m.Item.Name,
+                ["name"] = SensitiveTextMasker.Mask(m.Item.Name),
                 ["control_type"] = m.Item.ControlType,
                 ["rect_capture"] = new JsonObject
                 {
@@ -1087,7 +1135,7 @@ internal sealed class UiAutomationService
             {
                 ["element_id"] = target.Id,
                 ["op"] = op,
-                ["name"] = effectiveName,
+                ["name"] = SensitiveTextMasker.Mask(effectiveName),
                 ["control_type"] = target.ControlType,
                 ["hwnd"] = target.Hwnd.ToInt64(),
                 ["is_ocr"] = target.IsOcr,
@@ -1259,7 +1307,7 @@ internal sealed class UiAutomationService
         {
             ["element_id"] = elementId,
             ["hwnd"] = item.Hwnd.ToInt64(),
-            ["name"] = string.IsNullOrEmpty(liveName) ? item.Name : liveName,
+            ["name"] = SensitiveTextMasker.Mask(string.IsNullOrEmpty(liveName) ? item.Name : liveName),
             ["pattern"] = invokedVia,
         };
     }
@@ -1311,7 +1359,7 @@ internal sealed class UiAutomationService
         {
             ["element_id"] = elementId,
             ["hwnd"] = item.Hwnd.ToInt64(),
-            ["name"] = string.IsNullOrEmpty(liveName) ? item.Name : liveName,
+            ["name"] = SensitiveTextMasker.Mask(string.IsNullOrEmpty(liveName) ? item.Name : liveName),
             ["pattern"] = usedPattern,
             ["value_length"] = value.Length,
         };
