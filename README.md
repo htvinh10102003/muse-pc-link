@@ -1,7 +1,21 @@
 # Muse PC Link
+
+<p align="center">
+  <img src="assets/logo-transparent.png" alt="Logo Muse PC Link" width="180">
+</p>
+
+<p align="center">
+  <a href="https://github.com/htvinh10102003/muse-pc-link/releases/latest"><img alt="Bản phát hành mới nhất" src="https://img.shields.io/github/v/release/htvinh10102003/muse-pc-link"></a>
+  <a href="https://github.com/htvinh10102003/muse-pc-link/releases"><img alt="Lượt tải" src="https://img.shields.io/github/downloads/htvinh10102003/muse-pc-link/total"></a>
+  <a href="LICENSE"><img alt="Giấy phép MIT" src="https://img.shields.io/github/license/htvinh10102003/muse-pc-link"></a>
+  <a href="https://github.com/htvinh10102003/muse-pc-link/actions/workflows/build.yml"><img alt="Trạng thái build" src="https://github.com/htvinh10102003/muse-pc-link/actions/workflows/build.yml/badge.svg"></a>
+</p>
+
+<p align="center"><a href="README.en.md">English</a> · <strong>Tiếng Việt</strong></p>
+
 *by Vinh Studio — phiên bản 1.3.1, mã nguồn mở (MIT)*
 
-![Logo Muse PC Link](assets/logo-transparent.png)
+> **Ảnh chụp màn hình:** ảnh thật và GIF demo đang được chuẩn bị. Trong lúc chờ, trang này chỉ hiện logo dự án — không dùng ảnh dựng.
 
 **Muse PC Link** là ứng dụng nhỏ gọn trên Windows giúp bạn kết nối máy tính cá nhân với trợ lý AI của riêng bạn qua mạng riêng mã hóa **Tailscale**, để AI hỗ trợ thao tác ứng dụng, quản lý tệp và chạy công việc theo đúng yêu cầu của bạn.
 
@@ -172,15 +186,44 @@ CI trên GitHub Actions (`.github/workflows/build.yml`) build agent, chạy core
 
 ### Ký số
 
-Free code signing provided by SignPath.io, certificate by SignPath Foundation.
+Bộ cài hiện **chưa được ký số**, nên Windows SmartScreen có thể cảnh báo ở lần chạy đầu (mục 2). Dự án đã nộp đơn chương trình ký số miễn phí cho mã nguồn mở của SignPath Foundation nhưng chưa được duyệt vì dự án còn mới, chưa đủ tín hiệu cộng đồng/độ phủ công khai (sao GitHub, bài viết, thảo luận bên ngoài, hoạt động bền vững). Dự án sẽ nộp lại khi có thêm độ phủ — xem [SIGNING.md](SIGNING.md). Trong lúc chờ, mỗi bản phát hành đều kèm `checksums.txt` (SHA-256) để đối chiếu file tải về, và cập nhật trong app tự kiểm tra checksum trước khi chạy bộ cài.
 
-Bản phát hành chính thức được ký số theo quy trình ở [SIGNING.md](SIGNING.md). Bản tự build từ mã nguồn sẽ không có chữ ký này và Windows SmartScreen có thể cảnh báo như mục 2.
+## 9. So sánh ngắn
 
-## 9. Ủng hộ (donate)
+| | Muse PC Link | Computer use tích hợp sẵn (vd Claude Desktop) |
+| :--- | :--- | :--- |
+| Dùng với AI nào | Mọi agent có terminal / MCP | Trợ lý của một hãng |
+| Hiểu màn hình | Cây giao diện + snapshot chỉ gửi thay đổi trước, ảnh chụp dự phòng | Chụp ảnh mỗi bước |
+| Token | Thấp với app có cấu trúc; cao hơn khi phải chụp ảnh | Tốn đều theo số bước chụp |
+| Kiểm soát an toàn | Mã phiên, xác nhận trước việc nhạy cảm, khóa thư mục/chỉ đọc, banner, phím dừng khẩn cấp, nhật ký | Hãng quản lý, ít chốt chặn tại máy hơn |
+| Nhiều máy | Có, chọn máy đích theo tên | Một máy |
+| Việc cần mắt nhìn (canvas, thiết kế) | Yếu hơn, phải dự phòng ảnh chụp | Mạnh hơn nhờ vòng nhìn ảnh gốc |
+| Giá / giấy phép | Miễn phí, MIT mã nguồn mở | Nằm trong gói trả phí |
+| Độ chín | Dự án trẻ, bộ cài chưa ký số (mục 11) | Chỉn chu, ký số, hỗ trợ chính hãng |
 
-Muse PC Link miễn phí và mã nguồn mở. Nếu ứng dụng hữu ích, bạn có thể **mời Vinh Studio một ly cà phê** bằng mã QR trong ứng dụng (chân cửa sổ chính, cạnh dòng `by Vinh Studio`) — hoàn toàn tự nguyện, chỉ hiện khi bạn chủ động bấm vào, không bao giờ tự bật làm phiền và không mở khóa tính năng nào.
+## 10. Ủng hộ dự án
 
-## 10. Giấy phép
+Muse PC Link miễn phí và mã nguồn mở. Nếu ứng dụng hữu ích:
+
+- **Thả sao (star) cho repo** và chia sẻ cho người cần — độ phủ công khai chính là điều SignPath Foundation yêu cầu trước khi cấp ký số miễn phí, nên mỗi sao đều giúp dự án hết cảnh báo SmartScreen sớm hơn.
+- **Mở issue** báo lỗi, đặt câu hỏi hoặc kể app/công việc bạn đang dùng cùng Muse PC Link; phản hồi thật định hướng bản tiếp theo.
+- Tùy chọn: **mời Vinh Studio một ly cà phê** bằng mã QR trong ứng dụng (chân cửa sổ chính, cạnh dòng `by Vinh Studio`) — hoàn toàn tự nguyện, chỉ hiện khi bạn chủ động bấm vào, không bao giờ tự bật làm phiền và không mở khóa tính năng nào.
+
+## 11. Câu hỏi thường gặp
+
+**SmartScreen báo "Windows protected your PC" có sao không?**
+Bộ cài chưa ký số nên SmartScreen cảnh báo lần đầu. Chỉ bấm **More info → Run anyway** khi bạn tải từ trang Releases của repo này. Bạn có thể đối chiếu SHA-256 với `checksums.txt` kèm mỗi bản phát hành; cập nhật trong app tự làm bước kiểm tra này trước khi chạy bộ cài.
+
+**Vì sao chưa ký số?**
+Dự án đã nộp đơn SignPath Foundation (ký miễn phí cho mã nguồn mở) nhưng chưa được duyệt vì còn mới, chưa đủ tín hiệu cộng đồng/độ phủ. Sẽ nộp lại khi dự án được biết tới rộng hơn — sao, issue và bài viết giới thiệu đều giúp ích thật. Chi tiết ở [SIGNING.md](SIGNING.md).
+
+**Không có Tailscale dùng được không?**
+Không. Ứng dụng chỉ nghe trên địa chỉ Tailscale của máy (`100.64.0.0/10`, cổng `47631`) — lựa chọn an toàn có chủ đích, không mở gì ra LAN hay Internet.
+
+**AI dùng máy lúc tôi đi vắng được không?**
+Chỉ trong phiên bạn đã mở: sao chép mã phiên trước khi đi, hoặc nhờ người ở nhà mở khóa máy gửi mã mới. Ứng dụng không bao giờ tự mở khóa máy của bạn.
+
+## 12. Giấy phép
 
 Mã nguồn phát hành theo giấy phép **MIT** — xem [LICENSE](LICENSE). Copyright (c) 2026 Vinh Studio.
 

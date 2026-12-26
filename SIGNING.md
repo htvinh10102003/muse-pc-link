@@ -1,9 +1,9 @@
 # Ký số bản phát hành — SignPath Foundation
 *Muse PC Link — by Vinh Studio*
 
-Free code signing provided by SignPath.io, certificate by SignPath Foundation.
+Trạng thái hiện tại: đơn đăng ký chương trình mã nguồn mở của **SignPath Foundation** chưa được duyệt (26/12/2026) vì dự án còn mới, chưa đủ tín hiệu cộng đồng/độ phủ. Dự án sẽ nộp lại khi có thêm người dùng, sao GitHub và bài viết/thảo luận bên ngoài. Trong lúc chờ, bản phát hành chưa ký số; hãy chỉ tải từ GitHub Releases của repo và đối chiếu `checksums.txt`.
 
-Muse PC Link là dự án mã nguồn mở (MIT). Bản phát hành chính thức cho Windows được ký số Authenticode miễn phí thông qua chương trình dành cho dự án mã nguồn mở của **SignPath Foundation**, vận hành trên nền tảng **SignPath.io**. Chữ ký giúp Windows SmartScreen nhận diện nhà phát hành và người dùng kiểm chứng file tải về đúng bản chính thức, không bị sửa đổi.
+Khi được duyệt, dòng ghi nhận sẽ là: "Free code signing provided by SignPath.io, certificate by SignPath Foundation." Muse PC Link là dự án mã nguồn mở (MIT); chữ ký Authenticode qua SignPath sẽ giúp Windows SmartScreen nhận diện nhà phát hành và người dùng kiểm chứng file tải về đúng bản chính thức.
 
 ## Nguyên tắc
 
