@@ -1,0 +1,72 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build agent (Release)
+        run: dotnet build agent/MusePcLink.csproj -c Release
+
+      - name: Run core tests
+        run: dotnet run --project tests/MusePcAgent.Tests.csproj -c Release
+
+      - name: Bridge selftest
+        run: python bridge/muse_pc.py selftest
+
+      - name: Publish win-x64 single-file
+        run: >-
+          dotnet publish agent/MusePcLink.csproj -c Release -r win-x64
+          --self-contained true -p:PublishSingleFile=true
+          -p:IncludeNativeLibrariesForSelfExtract=true
+          -o dist/app
+
+      - name: Package release zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist/package | Out-Null
+          Copy-Item dist/app/MusePCLink.exe dist/package/
+          Copy-Item README.md, HUONG-DAN-CHO-AI.md, HUONG-DAN-CHO-MUSE.md, LICENSE dist/package/
+          New-Item -ItemType Directory -Force dist/package/bridge | Out-Null
+          Copy-Item bridge/muse_pc.py dist/package/bridge/
+          Compress-Archive -Path dist/package/* -DestinationPath dist/MusePCLink-win-x64.zip -Force
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MusePCLink-win-x64
+          path: dist/MusePCLink-win-x64.zip
+          if-no-files-found: error
+
+      # Ký số: bản phát hành chính thức được ký qua SignPath Foundation
+      # (xem SIGNING.md). Bước ký chạy ngoài workflow này theo quy trình
+      # SignPath (duyệt thủ công) trước khi công bố; zip ở đây là bản chưa ký.
+
+      - name: Create GitHub Release (tag v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/MusePCLink-win-x64.zip
+          generate_release_notes: true
