@@ -38,6 +38,13 @@ from pathlib import Path
 from typing import Any, Callable, Optional, Tuple
 
 SESSION_CODE_PREFIX = "muse-pc://"
+
+# Console Windows mặc định cp1252 không in được tiếng Việt; ép UTF-8 cho stdout/stderr.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError, OSError):
+        pass
 MAX_LINE_BYTES = 8 * 1024 * 1024 + 65536
 DEFAULT_PROXY_PORT = 3130
 DEFAULT_CONNECT_TIMEOUT_S = 15.0
