@@ -1,0 +1,37 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <RootNamespace>MusePcLink</RootNamespace>
+    <AssemblyName>MusePCLink</AssemblyName>
+    <Product>Muse PC Link</Product>
+    <AssemblyTitle>Muse PC Link</AssemblyTitle>
+    <Description>Muse PC Link — Kết nối an toàn để Muse điều khiển máy tính Windows qua Tailscale</Description>
+    <Version>1.1.0</Version>
+    <ApplicationIcon>..\assets\app.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <!-- PerMonitorV2: đặt duy nhất bằng Application.SetHighDpiMode trong Program.cs (không trùng ở csproj/manifest) -->
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <DebugType>embedded</DebugType>
+    <InvariantGlobalization>false</InvariantGlobalization>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="..\assets\logo-transparent.png" LogicalName="MusePcLink.Resources.logo-transparent.png" />
+    <EmbeddedResource Include="..\assets\app.ico" LogicalName="MusePcLink.Resources.app.ico" />
+    <EmbeddedResource Include="..\assets\donate-qr.png" LogicalName="MusePcLink.Resources.donate-qr.png" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\core\MusePcAgent.Core.csproj" />
+    <PackageReference Include="FlaUI.UIA3" Version="5.0.0" />
+  </ItemGroup>
+
+</Project>
