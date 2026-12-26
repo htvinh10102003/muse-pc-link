@@ -358,17 +358,17 @@ def write_json_600(path: Path, data: dict[str, Any]) -> None:
     if path.parent.name == "keys":
         try:
             os.chmod(path.parent, 0o700)
-        except OSError:
+        except (OSError, TypeError):
             pass
     content = (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     tmp_path = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
     fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
         os.chmod(fd, 0o600)
-    except (AttributeError, OSError):
+    except (AttributeError, OSError, TypeError):
         try:
             os.chmod(str(tmp_path), 0o600)
-        except OSError:
+        except (OSError, TypeError):
             pass
     try:
         with os.fdopen(fd, "wb") as f:
@@ -381,7 +381,7 @@ def write_json_600(path: Path, data: dict[str, Any]) -> None:
     except Exception:
         try:
             tmp_path.unlink(missing_ok=True)
-        except OSError:
+        except (OSError, TypeError):
             pass
         raise
 
@@ -391,7 +391,7 @@ def load_or_create_keys(home: Optional[Path] = None) -> Tuple[bytes, bytes, Path
     if kp.exists():
         try:
             os.chmod(str(kp), 0o600)
-        except OSError:
+        except (OSError, TypeError):
             pass
         try:
             obj = parse_strict_json(kp.read_text(encoding="utf-8"))
