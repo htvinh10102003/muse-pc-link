@@ -50,7 +50,7 @@ jobs:
           Copy-Item dist/app/MusePCLink.exe dist/package/
           Copy-Item README.md, HUONG-DAN-CHO-AI.md, HUONG-DAN-CHO-MUSE.md, LICENSE dist/package/
           New-Item -ItemType Directory -Force dist/package/bridge | Out-Null
-          Copy-Item bridge/muse_pc.py dist/package/bridge/
+          Copy-Item bridge/muse_pc.py, bridge/xlsx_peek.py dist/package/bridge/
           Compress-Archive -Path dist/package/* -DestinationPath dist/MusePCLink-win-x64.zip -Force
 
       - name: Upload build artifact
