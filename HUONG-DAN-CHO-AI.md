@@ -1,5 +1,7 @@
 # Hướng dẫn cho AI — Muse PC Link (giao thức mở)
-*Muse PC Link v1.3.0 — by Vinh Studio*
+*Muse PC Link v1.3.1 — by Vinh Studio*
+
+> **AI nhận được link raw của tài liệu này trong mẫu sao chép mã phiên:** cứ tự đọc tại https://raw.githubusercontent.com/htvinh10102003/muse-pc-link/main/HUONG-DAN-CHO-AI.md — người dùng cài bằng bộ cài không có file `.md` để gửi kèm. Chưa có Bridge thì tải bản mới nhất tại https://github.com/htvinh10102003/muse-pc-link/releases/latest (gói zip chứa `bridge/muse_pc.py`).
 
 Tài liệu này dành cho **bất kỳ trợ lý AI nào** được người dùng giao quyền điều khiển máy Windows của họ qua **Muse PC Link**. Tên gọi "Muse" trong ứng dụng chỉ là tên sản phẩm: giao thức bên dưới là **giao thức mở**, không khóa vào một hãng AI nào. Mọi AI có đủ 3 điều kiện ở mục 2 đều nối được bằng cùng một cầu nối `bridge/muse_pc.py` (Python 3, chỉ thư viện chuẩn).
 
@@ -33,7 +35,7 @@ Người dùng (chat) ──► AI agent (máy có terminal, bridge/muse_pc.py)
 | 2 | **Máy chạy Bridge nằm trong cùng tailnet** với máy Windows (Tailscale đã đăng nhập, tới được `100.64.x.x:47631`) | Agent chỉ nghe trên địa chỉ tailnet; không có đường qua Internet công cộng |
 | 3 | **Người dùng gửi mã phiên `muse-pc://...` còn hạn** (15 phút, 1 lần) | Đây là chìa khóa mở phiên; không có mã thì Agent từ chối mọi lệnh |
 
-Phía người dùng: đã mở `MusePCLink.exe`, hoàn tất onboarding, máy Windows đã đăng nhập Tailscale (có IP `100.64.x.x`), khay hệ thống báo **"Đang chờ Muse"**, rồi bấm **Sao chép mã phiên + hướng dẫn** và gửi cho AI.
+Phía người dùng: đã mở `MusePCLink.exe`, hoàn tất onboarding, máy Windows đã đăng nhập Tailscale (có IP `100.64.x.x`), khay hệ thống báo **"Đang chờ Muse"**, rồi bấm **Sao chép mã phiên + hướng dẫn** và gửi cho AI (nội dung sao chép kèm sẵn link raw của tài liệu này và link tải bản mới nhất, không cần gửi file `.md`).
 
 > ⚠️ **Chat web thường KHÔNG nối được.** ChatGPT, Gemini, Claude… trên trình duyệt (kể cả bản Plus/Pro) không có terminal bền, không giữ được khóa/file phiên, và không nằm trong tailnet của người dùng. Đừng hứa "kết nối" trong các khung chat đó — hãy hướng người dùng sang một agent có terminal ở mục 3. Ngoại lệ duy nhất: khi chính nền tảng đó cấp cho AI một môi trường chạy lệnh thật (sandbox/agent mode có shell + mạng tới tailnet) thì mới xét theo 3 điều kiện trên.
 

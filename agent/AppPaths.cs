@@ -17,7 +17,7 @@ namespace MusePcLink;
 internal static class AppPaths
 {
     public const string AppDisplayName = "Muse PC Link";
-    public const string AgentVersion = "1.3.0";
+    public const string AgentVersion = "1.3.1";
     public const string RunRegistryKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     public const string RunRegistryValueName = "MusePCLink";
 

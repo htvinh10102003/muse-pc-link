@@ -1,5 +1,5 @@
 # Muse PC Link
-*by Vinh Studio — phiên bản 1.3.0, mã nguồn mở (MIT)*
+*by Vinh Studio — phiên bản 1.3.1, mã nguồn mở (MIT)*
 
 ![Logo Muse PC Link](assets/logo-transparent.png)
 
@@ -8,6 +8,8 @@
 Tên gọi "Muse" là tên sản phẩm — **giao thức kết nối là giao thức mở**: bất kỳ AI nào có terminal, nằm trong cùng tailnet với máy Windows và nhận được mã phiên bạn gửi đều nối được qua cầu nối `bridge/muse_pc.py` (Python 3, chỉ thư viện chuẩn). Xem **[HUONG-DAN-CHO-AI.md](HUONG-DAN-CHO-AI.md)** (bản chung cho mọi AI: Muse, Claude Code/Desktop, Codex, Gemini CLI/Antigravity, Cursor/Windsurf/OpenClaw…) và **[HUONG-DAN-CHO-MUSE.md](HUONG-DAN-CHO-MUSE.md)** (phần riêng của Muse). Lưu ý: chat web thường (ChatGPT/Gemini/Claude trên trình duyệt) không có terminal nên **không** nối được — cần agent có terminal thật.
 
 ---
+
+**Mới ở 1.3.1:** cài bằng bộ cài không còn phải gửi file `.md` cho AI nữa. Nút **Sao chép mã phiên + hướng dẫn** sao chép mẫu ngắn gồm mã phiên riêng một dòng, link raw để AI tự đọc hướng dẫn (https://raw.githubusercontent.com/htvinh10102003/muse-pc-link/main/HUONG-DAN-CHO-AI.md) và link tải Bridge/bản mới nhất (https://github.com/htvinh10102003/muse-pc-link/releases/latest). Cửa sổ chính có thêm liên kết **Hướng dẫn cho AI** mở trang hướng dẫn trên GitHub.
 
 **Mới ở 1.3.0** (gộp cả snapshot diff của 1.2.1: cùng một app/màn hình chỉ gửi dòng snapshot mới — `snapshot_mode: "diff"`, chuyển giao diện mới gửi đủ 60 dòng `"full"`, ép bằng `--snapshot full|diff|none`):
 
@@ -59,7 +61,7 @@ Khi mở lần đầu (hoặc khi chọn **Làm lại hướng dẫn** ở khay 
    - Nếu máy chưa có Tailscale: ứng dụng tự động tải bộ cài MSI chính thức từ `pkgs.tailscale.com`, kiểm tra chữ ký số chính hãng của **Tailscale Inc.** rồi cài đặt (Windows sẽ hỏi xác nhận quyền quản trị UAC **1 lần** — hãy bấm **Yes**).
    - Nếu chưa đăng nhập Tailscale: trình duyệt sẽ tự mở trang đăng nhập Tailscale. Ngay khi bạn đăng nhập xong và máy nhận địa chỉ `100.64.x.x`, ứng dụng tự chuyển sang Màn 2.
 2. **Màn 2 — Ghép nối với Muse**:
-   - Lần đầu tiên, hãy gửi kèm file **`HUONG-DAN-CHO-MUSE.md`** (kèm **`HUONG-DAN-CHO-AI.md`**) cho Muse; với AI khác, gửi **`HUONG-DAN-CHO-AI.md`** (và duyệt link xin gia nhập mạng Tailscale nếu Muse gửi link yêu cầu duyệt thiết bị).
+   - Không cần gửi kèm file `.md`: nội dung sao chép đã chứa link công khai để AI tự đọc hướng dẫn và link tải Bridge/bản mới nhất (duyệt link xin gia nhập mạng Tailscale nếu Muse gửi link yêu cầu duyệt thiết bị).
    - Bấm nút **Sao chép mã phiên + hướng dẫn cho Muse**, rồi dán gửi vào khung chat với Muse.
    - Khi Muse kết nối thành công, cửa sổ sẽ tự động chuyển sang Màn 3.
 3. **Màn 3 — Hoàn tất**:
@@ -80,7 +82,7 @@ Nhấp đúp vào biểu tượng **Muse PC Link** ở khay hệ thống (gần 
 | **Tạm dừng** | Xám đậm | Bạn đang rê chuột/gõ phím (Muse tự nhường 5 giây) hoặc máy đang khóa màn hình. |
 | **Đã dừng** | Đỏ nhạt | Phiên trước vừa được bạn bấm dừng. Mã phiên mới đã sẵn sàng bên dưới khi cần nối lại. |
 
-Khi cần mở phiên mới cho Muse, bạn chỉ cần mở cửa sổ chính, bấm **Sao chép mã phiên + hướng dẫn cho Muse** và dán vào khung chat. Nội dung sao chép đã bao gồm sẵn cả câu dặn dò chuẩn và toàn bộ mã phiên `muse-pc://...`.
+Khi cần mở phiên mới cho Muse, bạn chỉ cần mở cửa sổ chính, bấm **Sao chép mã phiên + hướng dẫn cho Muse** và dán vào khung chat. Nội dung sao chép đã bao gồm sẵn câu dặn dò chuẩn, toàn bộ mã phiên `muse-pc://...` riêng một dòng, link raw hướng dẫn cho AI tự đọc (https://raw.githubusercontent.com/htvinh10102003/muse-pc-link/main/HUONG-DAN-CHO-AI.md) và link tải Bridge/bản mới nhất (https://github.com/htvinh10102003/muse-pc-link/releases/latest). Liên kết **Hướng dẫn cho AI** trong cửa sổ chính mở trang hướng dẫn trên GitHub (https://github.com/htvinh10102003/muse-pc-link/blob/main/HUONG-DAN-CHO-AI.md).
 
 **Giới hạn phiên (tùy chọn, từ 1.3.0):** trong cửa sổ chính, mục **Giới hạn phiên** cho chọn **thư mục được phép** (để trống = không giới hạn như cũ) và công tắc **Phiên chỉ đọc** (AI chỉ quan sát/đọc). Đổi lựa chọn sẽ tạo mã phiên mới — mã cũ hết hiệu lực. Giới hạn hiện rõ dưới mục chọn, trong câu sao chép gửi AI, trên banner khi phiên chạy và trong `status` (`scope`/`read_only`).
 

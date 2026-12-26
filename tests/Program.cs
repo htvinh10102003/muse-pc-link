@@ -924,7 +924,11 @@ internal static class Program
         string share = SessionCode.BuildShareText(encoded);
         Assert(share.Contains("Muse PC Link", StringComparison.Ordinal) && !share.Contains("Muse PC Agent", StringComparison.Ordinal),
             "BuildShareText phải dùng tên 'Muse PC Link' theo NAME-NOTE.md");
-        Assert(share.Contains("HUONG-DAN-CHO-AI.md", StringComparison.Ordinal), "BuildShareText nhắc gửi HUONG-DAN-CHO-AI.md");
+        Assert(share.Contains(SessionCode.AiGuideRawUrl, StringComparison.Ordinal), "BuildShareText kèm link raw hướng dẫn cho AI tự đọc");
+        Assert(share.Contains(SessionCode.LatestReleaseUrl, StringComparison.Ordinal), "BuildShareText kèm link tải Bridge/bản mới nhất");
+        Assert(share.Contains("\n" + encoded + "\n", StringComparison.Ordinal), "BuildShareText để mã phiên riêng một dòng");
+        Assert(!share.Contains("gửi kèm", StringComparison.Ordinal) && !share.Contains("xin tôi file", StringComparison.Ordinal),
+            "BuildShareText không còn yêu cầu người dùng gửi file .md");
 
         string preview = SessionCode.BuildPreviewText(encoded);
         Assert(preview.Contains('…') && preview.Length < share.Length, "BuildPreviewText rút gọn mã");

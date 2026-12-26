@@ -21,6 +21,15 @@ public sealed record SessionCodeInfo(
 public static class SessionCode
 {
     public const string Prefix = "muse-pc://";
+    /// <summary>Link raw công khai để AI tự đọc hướng dẫn, người dùng cài bằng installer không cần gửi file .md.</summary>
+    public const string AiGuideRawUrl =
+        "https://raw.githubusercontent.com/htvinh10102003/muse-pc-link/main/HUONG-DAN-CHO-AI.md";
+    /// <summary>Trang GitHub đọc được bằng trình duyệt, nút "Hướng dẫn cho AI" trong app mở link này.</summary>
+    public const string AiGuidePageUrl =
+        "https://github.com/htvinh10102003/muse-pc-link/blob/main/HUONG-DAN-CHO-AI.md";
+    /// <summary>Trang tải Bridge/bản mới nhất cho AI chưa có Bridge.</summary>
+    public const string LatestReleaseUrl =
+        "https://github.com/htvinh10102003/muse-pc-link/releases/latest";
 
     public static string Encode(SessionCodeInfo info)
     {
@@ -88,12 +97,15 @@ public static class SessionCode
     public static string BuildShareText(string code, SessionRestrictions? restrictions)
     {
         string limit = restrictions is { IsUnrestricted: false }
-            ? " Lưu ý phiên này có giới hạn do tôi chọn trong app: " + restrictions.DescribeVi() +
+            ? "\nLưu ý phiên này có giới hạn do tôi chọn trong app: " + restrictions.DescribeVi() +
               " — Agent sẽ chặn lệnh ngoài giới hạn, đừng cố vòng qua."
             : "";
-        return "Đây là mã phiên Muse PC Link để bạn điều khiển máy tính của tôi trong phiên này: " + code +
-            ". Hãy đọc file HUONG-DAN-CHO-AI.md tôi gửi kèm (nếu chưa có, hãy xin tôi file đó), kết nối bằng Bridge theo hướng dẫn, " +
-            "kiểm tra trạng thái máy rồi báo lại cho tôi. Chỉ làm việc tôi yêu cầu; việc xóa file/chuyển tiền/giao dịch phải hỏi tôi xác nhận trước." +
+        return "Đây là mã phiên Muse PC Link để bạn điều khiển máy tính của tôi trong phiên này:\n" +
+            code + "\n" +
+            "Hãy tự đọc hướng dẫn tại " + AiGuideRawUrl + " (không cần tôi gửi file). " +
+            "Nếu chưa có Bridge, tải bản mới nhất tại " + LatestReleaseUrl + ". " +
+            "Kết nối theo hướng dẫn, kiểm tra trạng thái máy rồi báo lại cho tôi. " +
+            "Chỉ làm việc tôi yêu cầu; việc xóa file/chuyển tiền/giao dịch phải hỏi tôi xác nhận trước." +
             limit;
     }
 

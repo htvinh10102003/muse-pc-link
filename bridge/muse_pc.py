@@ -45,7 +45,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional, Tuple
 
 SESSION_CODE_PREFIX = "muse-pc://"
-BRIDGE_VERSION = "1.3.0"
+BRIDGE_VERSION = "1.3.1"
 
 # Console Windows mặc định cp1252 không in được tiếng Việt; ép UTF-8 cho stdout/stderr.
 for _stream in (sys.stdout, sys.stderr):

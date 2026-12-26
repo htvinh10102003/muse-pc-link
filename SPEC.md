@@ -1,4 +1,4 @@
-# SPEC Muse PC Link v1.3.0 — giao thức mở (mã nguồn mở, MIT)
+# SPEC Muse PC Link v1.3.1 — giao thức mở (mã nguồn mở, MIT)
 
 Đặc tả giao thức Agent ↔ Bridge và yêu cầu triển khai. Giao thức **mở cho mọi AI** có terminal + cùng tailnet + mã phiên (xem HUONG-DAN-CHO-AI.md); "Muse" là tên sản phẩm, không phải khóa hãng. Đọc LOGIC-MAP.md cùng thư mục để hiểu bối cảnh.
 
@@ -68,10 +68,11 @@ Mở lần đầu (onboarding_done=false) hoặc bấm "Làm lại hướng dẫ
   - Chưa cài Tailscale: tự tải MSI chính thức từ pkgs.tailscale.com đúng kiến trúc (amd64/arm64; URL dạng https://pkgs.tailscale.com/stable/tailscale-setup-<version>-amd64.msi — cần lấy bản mới nhất: thử https://pkgs.tailscale.com/stable/ listing hoặc URL latest nếu có; nếu không chắc version, dùng trang https://tailscale.com/download/windows để tìm link MSI; ghi rõ cách đã chọn trong code comment), kiểm tra chữ ký số Authenticode của file tải (WinVerifyTrust / X509Certificate, nhà phát hành Tailscale) trước khi chạy, cài im lặng msiexec /qn TS_NOLAUNCH=true TS_UNATTENDEDMODE=always với 1 hộp UAC (verb runas). Thanh tiến trình "Đang cài Tailscale...".
   - Đã cài nhưng chưa đăng nhập/Connected: chạy tailscale.exe up (hoặc login) để lấy URL đăng nhập, mở trình duyệt, hiện "Đang chờ bạn đăng nhập...", dò mỗi 2s (địa chỉ tailnet xuất hiện / tailscale status), Connected tự sang màn 2. Sau đăng nhập bật unattended: tailscale set --unattended=true (nếu lệnh lỗi thì bỏ qua, ghi nhật ký).
   - Lỗi (tải thất bại/UAC từ chối/chờ quá lâu 5 phút): thông báo tiếng Việt ngắn + nút Thử lại, không hiện mã lỗi thô.
-- Màn 2: Mã phiên + hướng dẫn "Gửi mã này cho Muse của bạn" + nút sao chép (nội dung mẫu dưới) + dòng nhắc gửi kèm HUONG-DAN-CHO-MUSE.md lần đầu. Tự chờ Muse kết nối (phiên ARMED) rồi tự sang màn 3. Đã có phiên active thì bỏ qua.
+- Màn 2: Mã phiên + hướng dẫn "Gửi mã này cho Muse của bạn" + nút sao chép (nội dung mẫu dưới) + dòng nhắc không cần gửi file, nội dung sao chép đã kèm link hướng dẫn công khai. Tự chờ Muse kết nối (phiên ARMED) rồi tự sang màn 3. Đã có phiên active thì bỏ qua.
 - Màn 3: Hoàn tất, tóm tắt trạng thái, 2 công tắc chọn sẵn (tự khởi động cùng Windows qua HKCU Run, phím dừng khẩn cấp), nút Xong -> thu xuống tray, onboarding_done=true.
-- Nội dung sao chép mẫu (giữ ngắn, khớp giao thức):
-"Đây là mã phiên Muse PC Agent để bạn điều khiển máy tính của tôi trong phiên này: <mã phiên>. Hãy đọc file HUONG-DAN-CHO-MUSE.md tôi gửi kèm (nếu chưa có, hãy xin tôi file đó), kết nối bằng Bridge theo hướng dẫn, kiểm tra trạng thái máy rồi báo lại cho tôi. Chỉ làm việc tôi yêu cầu; việc xóa file/chuyển tiền/giao dịch phải hỏi tôi xác nhận trước."
+- Nội dung sao chép mẫu (giữ ngắn, khớp giao thức; mã phiên riêng một dòng; từ 1.3.1 kèm link công khai để AI tự đọc, người dùng cài bằng installer không cần gửi file .md):
+"Đây là mã phiên Muse PC Link để bạn điều khiển máy tính của tôi trong phiên này:\n<mã phiên>\nHãy tự đọc hướng dẫn tại https://raw.githubusercontent.com/htvinh10102003/muse-pc-link/main/HUONG-DAN-CHO-AI.md (không cần tôi gửi file). Nếu chưa có Bridge, tải bản mới nhất tại https://github.com/htvinh10102003/muse-pc-link/releases/latest. Kết nối theo hướng dẫn, kiểm tra trạng thái máy rồi báo lại cho tôi. Chỉ làm việc tôi yêu cầu; việc xóa file/chuyển tiền/giao dịch phải hỏi tôi xác nhận trước."
+- Cửa sổ chính có liên kết "Hướng dẫn cho AI" mở https://github.com/htvinh10102003/muse-pc-link/blob/main/HUONG-DAN-CHO-AI.md bằng trình duyệt mặc định.
 
 ## Lệnh (method) và phân quyền — Agent cưỡng chế cứng
 Nhóm: ALLOW (tự chạy), CONFIRM (need_confirm + confirm_token), DENY (not_executed, policy_denied).

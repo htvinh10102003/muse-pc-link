@@ -7,7 +7,7 @@ namespace MusePcLink;
 ///  - Màn 1: Chào + 3 dòng giải thích + nút "Bắt đầu". Tự kiểm tra Tailscale, tự tải MSI chính thức
 ///    từ pkgs.tailscale.com, kiểm tra chữ ký Authenticode, cài im lặng 1 UAC, mở trình duyệt đăng nhập
 ///    và dò Connected mỗi 2 giây. Lỗi hiện tiếng Việt ngắn + nút Thử lại.
-///  - Màn 2: Mã phiên + nút sao chép kèm hướng dẫn + nhắc gửi kèm HUONG-DAN-CHO-AI.md lần đầu.
+///  - Màn 2: Mã phiên + nút sao chép kèm link hướng dẫn công khai cho AI tự đọc.
 ///    Tự chờ Muse kết nối (phiên ARMED) để tự chuyển sang Màn 3 (bỏ qua nếu đã có phiên active).
 ///  - Màn 3: Hoàn tất + tóm tắt trạng thái + 3 công tắc chọn sẵn (HKCU Run + phím dừng khẩn cấp + giữ máy thức) + nút "Xong".
 ///  - Chân cửa sổ: dòng thương hiệu tinh tế "by Vinh Studio" (không hiện popup donate trên onboarding).
@@ -257,7 +257,7 @@ internal sealed class OnboardingForm : Form
             BackColor = Color.Transparent,
             ForeColor = UiTheme.AccentPurple,
             Font = UiTheme.FontSection(9f),
-            Text = "Lần đầu kết nối, hãy gửi kèm file HUONG-DAN-CHO-AI.md cho Muse.",
+            Text = "Không cần gửi file: nội dung sao chép đã kèm link để AI tự đọc hướng dẫn.",
             TextAlign = ContentAlignment.MiddleLeft,
         };
         _s2RemCard.Controls.Add(_s2RemLabel);

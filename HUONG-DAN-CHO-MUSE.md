@@ -1,5 +1,5 @@
 # Hướng dẫn vận hành Muse PC Link (Dành cho Muse)
-*Muse PC Link v1.3.0 — by Vinh Studio*
+*Muse PC Link v1.3.1 — by Vinh Studio*
 
 > **Đọc trước:** [HUONG-DAN-CHO-AI.md](HUONG-DAN-CHO-AI.md) là tài liệu chung cho mọi AI — kiến trúc, điều kiện tiên quyết, **bảng lệnh Bridge đầy đủ** (gồm `paste`/`act`/`ocr`/`find`/`sequence`/`snapshot_text`/`capture --elements`/`--force`), Set-of-Mark, `unchanged`, **thứ tự tiết kiệm token** và **quy tắc an toàn bắt buộc** đều nằm ở đó. File này chỉ giữ phần **riêng của Muse**; khi hai file lệch nhau, HUONG-DAN-CHO-AI.md là bản chuẩn cho giao thức/lệnh.
 

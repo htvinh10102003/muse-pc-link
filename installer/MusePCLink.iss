@@ -1,9 +1,9 @@
 ; Muse PC Link — bộ cài Inno Setup, cài theo người dùng (không cần quyền admin).
-; Build: ISCC.exe installer\MusePCLink.iss /DAppVersion=1.3.0
+; Build: ISCC.exe installer\MusePCLink.iss /DAppVersion=1.3.1
 ; Nguồn file: dist\package (workflow đóng gói trước khi gọi ISCC).
 
 #ifndef AppVersion
-  #define AppVersion "1.3.0"
+  #define AppVersion "1.3.1"
 #endif
 
 #define AppName "Muse PC Link"

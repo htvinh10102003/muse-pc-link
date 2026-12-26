@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using MusePcAgent.Core;
 
 namespace MusePcLink;
@@ -66,6 +67,7 @@ internal sealed class MainForm : Form
     private readonly ModernButton _newCodeButton;
     private readonly ModernButton _stopButton;
     private readonly LinkLabel _historyLink;
+    private readonly LinkLabel _aiGuideLink;
     private readonly LinkLabel _guideLink;
     private readonly ToggleOptionRow _keepAwakeToggle;
 
@@ -378,6 +380,20 @@ internal sealed class MainForm : Form
         _historyLink.LinkClicked += (_, _) => _onOpenHistory();
         _root.Controls.Add(_historyLink);
 
+        _aiGuideLink = new LinkLabel
+        {
+            Text = "Hướng dẫn cho AI",
+            Font = UiTheme.FontCaption(9f),
+            LinkColor = UiTheme.PrimaryBlue,
+            ActiveLinkColor = UiTheme.PrimaryBlueActive,
+            VisitedLinkColor = UiTheme.PrimaryBlue,
+            LinkBehavior = LinkBehavior.HoverUnderline,
+            AutoSize = false,
+            TextAlign = ContentAlignment.MiddleCenter,
+        };
+        _aiGuideLink.LinkClicked += (_, _) => OpenAiGuidePage();
+        _root.Controls.Add(_aiGuideLink);
+
         _guideLink = new LinkLabel
         {
             Text = "Làm lại hướng dẫn",
@@ -559,6 +575,18 @@ internal sealed class MainForm : Form
             _updateBusy = false;
             _updateButton.Enabled = true;
             RefreshView();
+        }
+    }
+
+    private static void OpenAiGuidePage()
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo(SessionCode.AiGuidePageUrl) { UseShellExecute = true });
+        }
+        catch
+        {
+            // Trình duyệt mặc định không mở được: bỏ qua, nội dung sao chép vẫn kèm link raw cho AI.
         }
     }
 
@@ -836,11 +864,15 @@ internal sealed class MainForm : Form
             int historyW = Math.Max(S(86), TextRenderer.MeasureText(_historyLink.Text, _historyLink.Font).Width + S(8));
             int historyLeft = _stopButton.Right + S(10);
             _historyLink.Bounds = new Rectangle(historyLeft, y, historyW, secBtnH);
+            y = _newCodeButton.Bottom + S(2);
 
-            int guideLeft = _historyLink.Right + S(6);
-            int guideW = Math.Max(S(100), clientW - padX - guideLeft);
-            _guideLink.Bounds = new Rectangle(guideLeft, y, guideW, secBtnH);
-            y = _newCodeButton.Bottom + S(10);
+            // Hàng liên kết: Hướng dẫn cho AI (mở GitHub) + Làm lại hướng dẫn (onboarding)
+            int linkRowH = S(28);
+            int aiGuideW = Math.Max(S(120), TextRenderer.MeasureText(_aiGuideLink.Text, _aiGuideLink.Font).Width + S(8));
+            _aiGuideLink.Bounds = new Rectangle(padX, y, aiGuideW, linkRowH);
+            int guideW = Math.Max(S(130), TextRenderer.MeasureText(_guideLink.Text, _guideLink.Font).Width + S(8));
+            _guideLink.Bounds = new Rectangle(clientW - padX - guideW, y, guideW, linkRowH);
+            y += linkRowH + S(6);
 
             // 7b. Công tắc keep-awake
             int keepAwakeH = _keepAwakeToggle.GetPreferredHeight(contentW);
