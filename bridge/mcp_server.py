@@ -48,14 +48,25 @@ _TARGET = _S  # target: máy đích ghi đè cho riêng lệnh này (nha/cty)
 _CONFIRM = _S  # confirm_token khi Agent yêu cầu xác nhận
 
 
+# Annotation MCP: khai đúng bản chất tool để client cảnh báo trước khi gọi.
+# Tool chỉ đọc: không đổi trạng thái, gọi lại an toàn, không chạm thế giới ngoài.
+_READ_ONLY = {"readOnlyHint": True, "destructiveHint": False,
+              "idempotentHint": True, "openWorldHint": False}
+# Tool thao tác: có thể đổi/xóa trạng thái trên PC (kể cả qua mạng), gọi lại
+# không bảo đảm cho cùng kết quả.
+_MUTATING = {"readOnlyHint": False, "destructiveHint": True,
+             "idempotentHint": False, "openWorldHint": True}
+
+
 def _tool(name: str, description: str, actions: list[str], properties: dict[str, Any],
-          action_required: bool = True) -> dict[str, Any]:
+          annotations: dict[str, bool], action_required: bool = True) -> dict[str, Any]:
     props: dict[str, Any] = {"action": {"type": "string", "enum": actions}}
     props.update(properties)
     props["target"] = _TARGET
     return {
         "name": name,
         "description": description,
+        "annotations": dict(annotations),
         "inputSchema": {
             "type": "object",
             "properties": props,
@@ -76,6 +87,7 @@ TOOLS: list[dict[str, Any]] = [
          "max_width": _I, "elements": _B, "force": _B, "include_image": _B,
          "monitor_index": _I,
          "crop_rect": {"type": "object"}},
+        _READ_ONLY,
     ),
     _tool(
         "interact",
@@ -89,6 +101,7 @@ TOOLS: list[dict[str, Any]] = [
          "steps": {"type": "array", "items": {"type": "object"}},
          "delta": _I, "app": _S, "args": {"type": "array", "items": _S}, "restart": _B,
          "confirm_token": _CONFIRM},
+        _MUTATING,
     ),
     _tool(
         "file_ops",
@@ -101,6 +114,7 @@ TOOLS: list[dict[str, Any]] = [
          "modified_after": _S, "modified_before": _S, "within_days": _I, "max_results": _I,
          "max_content_bytes": _I, "recursive": _B, "max_pages": _I, "max_chars": _I,
          "confirm_token": _CONFIRM},
+        _MUTATING,
     ),
     _tool(
         "shell",
@@ -110,6 +124,7 @@ TOOLS: list[dict[str, Any]] = [
         ["exec", "job_start", "job_status", "job_cancel"],
         {"argv": {"type": "array", "items": _S}, "cwd": _S, "timeout_ms": _I, "job_id": _S,
          "offset": _I, "confirm_token": _CONFIRM},
+        _MUTATING,
         action_required=False,
     ),
     _tool(
@@ -121,12 +136,14 @@ TOOLS: list[dict[str, Any]] = [
          "description": _S, "names": {"type": "array", "items": _S},
          "macros": {"type": "array", "items": {"type": "object"}},
          "mode": _S, "preview": _B, "confirm_token": _CONFIRM},
+        _MUTATING,
     ),
     _tool(
         "machines",
         "Máy/phiên đã lưu phía Bridge. action=list: tên target, tên máy, máy mặc định (không chạm Agent).",
         ["list"],
         {},
+        _READ_ONLY,
         action_required=False,
     ),
 ]
@@ -778,6 +795,21 @@ def run_selftest() -> int:
 
     check("tools/list gọn: 6 tool cốt lõi", len(TOOLS) == 6 and TOOL_NAMES == {
         "observe", "interact", "file_ops", "shell", "macro", "machines"})
+
+    # Annotation đủ 4 hint boolean cho từng tool, đúng mức nguy hiểm đã khai:
+    # observe/machines chỉ đọc; interact/file_ops/shell/macro thao tác được.
+    _expected_annotations = {
+        "observe": _READ_ONLY, "machines": _READ_ONLY,
+        "interact": _MUTATING, "file_ops": _MUTATING,
+        "shell": _MUTATING, "macro": _MUTATING,
+    }
+    for _t in TOOLS:
+        _ann = _t.get("annotations") or {}
+        check(f"tool {_t['name']} đủ 4 annotation boolean đúng khai báo",
+              _ann == _expected_annotations[_t["name"]]
+              and set(_ann) == {"readOnlyHint", "destructiveHint",
+                                "idempotentHint", "openWorldHint"}
+              and all(isinstance(v, bool) for v in _ann.values()))
     print(f"    [đo] tools/list: {len(TOOLS)} tool, {tools_list_bytes()} byte JSON gọn "
           f"(bộ cũ 20 tool, 6659 byte)")
 
