@@ -10,7 +10,9 @@
   <a href="LICENSE"><img alt="Giấy phép MIT" src="https://img.shields.io/github/license/htvinh10102003/muse-pc-link"></a>
   <a href="https://github.com/htvinh10102003/muse-pc-link/actions/workflows/build.yml"><img alt="Trạng thái build" src="https://github.com/htvinh10102003/muse-pc-link/actions/workflows/build.yml/badge.svg"></a>
 </p>
+
 [![M8ven Score](https://m8ven.ai/badge/mcp/htvinh10102003-muse-pc-link-q26c8p?v=a8818b25f9df2436fa2ae142983589f6)](https://m8ven.ai/mcp/htvinh10102003-muse-pc-link-q26c8p?s=readme)
+
 <p align="center"><a href="README.en.md">English</a> · <strong>Tiếng Việt</strong></p>
 
 *by Vinh Studio — phiên bản 1.3.1, mã nguồn mở (MIT)*
